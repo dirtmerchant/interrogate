@@ -101,6 +101,7 @@ def jaccard($a; $b): ($a + $b | unique | length) as $u
 def pairs($n): [range(0; $n) as $i | range($i + 1; $n) as $j | [$i, $j]];
 def overlaps($c; $set): any($set[]; .path == $c.path and .start <= $c.end and $c.start <= .end);
 def norm_name: ascii_downcase | gsub("[^a-z0-9]"; "");
+def mpath: sub("^\\./"; "") | sub("/+$"; "");
 # Kendall-style agreement on the order of items two rankings share:
 # (concordant - discordant) / pairs, from -1 (reversed) to 1 (same order).
 def rank_agreement($a; $b):
@@ -191,6 +192,33 @@ def rank_agreement($a; $b):
               in_every_run: [$by[] | select(.runs == ($l | length)) | {pattern: .names[0], status_agrees: ((.statuses | unique | length) == 1), statuses, violations}],
               in_some_runs: [$by[] | select(.runs < ($l | length)) | {pattern: .names[0], runs, statuses}],
               status_agreement: ([$by[] | select(.runs == ($l | length)) | if (.statuses | unique | length) == 1 then 1 else 0 end] | mean)
+            } end),
+    # Edges are matched by "from -> to"; cycles by the set of modules in
+    # them, so a -> b -> a and b -> a -> b are the same cycle.
+    edges: (
+      [$runs[] | [.indexes[] | select(.kind == "edges" and .status == "pass")] | last | (.rows // null)
+        | if . then map({key: "\(.from | mpath) -> \(.to | mpath)", measured}) else null end] as $e
+      | [$e[] | select(. != null)] as $l
+      | if ($l | length) < 2 then {compared: false, reason: "fewer than two runs have a valid edges index"} else
+          ($l | map(map(.key) | unique)) as $k
+          | ([$runs[] | [.indexes[] | select(.kind == "cycles" and .status == "pass")] | last | (.rows // null)
+              | if . then map(.modules | map(mpath) | unique | join(", ")) | map(select(. != "")) | unique else null end]
+             | map(select(. != null))) as $cy
+          | {
+              compared: true,
+              runs: ($l | length),
+              edges_per_run: ($k | map(length)),
+              agreement: ([pairs($k | length)[] as [$i, $j] | jaccard($k[$i]; $k[$j])] | map(select(. != null)) | mean),
+              in_every_run: ($k | reduce .[1:][] as $f (.[0]; [.[] | select(. as $x | $f | index([$x]))])),
+              in_one_run: ([$k[][]] | group_by(.) | map(select(length == 1) | .[0])),
+              measured_flag_differs: ([$k | reduce .[1:][] as $f (.[0]; [.[] | select(. as $x | $f | index([$x]))]) | .[] as $x
+                  | select(([$l[][] | select(.key == $x) | .measured] | unique | length) > 1)]),
+              cycles: (if ($cy | length) < 2 then {compared: false, reason: "fewer than two runs have a valid cycles index"} else {
+                  compared: true,
+                  agreement: ([pairs($cy | length)[] as [$i, $j] | jaccard($cy[$i]; $cy[$j]) // 1] | mean),
+                  in_every_run: ($cy | reduce .[1:][] as $f (.[0]; [.[] | select(. as $x | $f | index([$x]))])),
+                  in_one_run: ([$cy[][]] | group_by(.) | map(select(length == 1) | .[0]))
+                } end)
             } end)
   }
 JQ
@@ -230,5 +258,17 @@ printf '%s\n' "$report" | jq -r --arg out "$OUTFILE" '
      (.patterns.in_every_run[] | "  \(if .status_agrees then "same  " else "DIFFER" end) \(.pattern): \(.statuses | join(" / ")), violations \(.violations | map(tostring) | join(" / "))"),
      (.patterns.in_some_runs[] | "  some   \(.pattern): in \(.runs) of the runs (\(.statuses | join(" / ")))"))
    else "Patterns: not compared (\(.patterns.reason))" end),
+  "",
+  (if .edges.compared and (.steps.boundaries.notes_identical // false) then
+    "Edges: the boundaries notes are identical in every run (copied, or run once), so their agreement is trivial, not measured"
+   elif .edges.compared then
+    ("Edges (\(.edges.runs) runs): agreement \(.edges.agreement | pct), edges per run \(.edges.edges_per_run | map(tostring) | join("/")), in every run \(.edges.in_every_run | length)",
+     (.edges.in_one_run[] | "  one run: \(.)"),
+     (.edges.measured_flag_differs[] | "  measured in some runs, estimated in others: \(.)"),
+     (if .edges.cycles.compared then
+       ("  cycles: agreement \(.edges.cycles.agreement | pct); in every run: \(.edges.cycles.in_every_run | map("{" + . + "}") | join(", ") | if . == "" then "none" else . end)",
+        (.edges.cycles.in_one_run[] | "  cycle in one run: {\(.)}"))
+      else "  cycles: not compared (\(.edges.cycles.reason))" end))
+   else "Edges: not compared (\(.edges.reason))" end),
   "",
   "Written to \($out)"'

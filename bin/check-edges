@@ -1,0 +1,314 @@
+#!/usr/bin/env bash
+# Check the boundaries notes' edges, cycles, and violations against the
+# imports bin/measure extracted at the assessed commit.
+#
+# check-citations confirms that each cited line exists. This goes one step
+# further for the boundaries step: when the notes say an edge is measured, the
+# cited line must be an import, in imports.tsv, from the claimed module into
+# the claimed one. It also computes the module graph from imports.tsv and
+# reports the edges and cycles the notes left out.
+#
+# imports.tsv is itself a regex heuristic, so "confirmed" means the notes
+# agree with the measurement, not that the measurement is complete or right.
+#
+# Needs bash 3.2+, git (for git targets), and jq.
+set -euo pipefail
+
+SELF="check-edges"
+PLUGIN_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=../lib/common.sh
+. "$PLUGIN_ROOT/lib/common.sh"
+
+usage() {
+  cat <<'EOF'
+Usage: check-edges [options] [target-dir]
+
+Reads the edges, cycles, and violations findings indexes of the boundaries
+notes (from the citations.json check-citations wrote, which must be current)
+and checks each row against <dir>/metrics/imports.tsv. Writes edges.json.
+Exits 0 when nothing contradicts the measurements, 1 when something does,
+2 on a usage error or a missing or stale input.
+
+Fails (exit 1):
+  - a module named in the tables doesn't exist
+  - an edge's example, or a violation's location, isn't inside its from module
+  - a measured edge whose cited line is not an import into its to module
+  - a cited line that imports.tsv shows importing something else
+  - a cycle with a step that is neither measured nor in the edge table
+Reports without failing:
+  - edges imports.tsv has between the named modules that the notes omit
+  - cycles in the measured graph that the notes don't report
+  - estimated edges and violations whose cited line isn't a measured import
+
+Options:
+  --commit SHA      Check modules against this commit (default: run.json, then HEAD).
+  --worktree        Check modules against the working tree.
+  --dir DIR         Notes directory, relative to target-dir (default .interrogate).
+  --out FILE        Where to write the report (default <dir>/edges.json). - for stdout.
+  -q, --quiet       Print only the summary, failures, and warnings.
+  -h, --help        Show this help.
+EOF
+}
+
+COMMIT=""
+WORKTREE=0
+DIR=".interrogate"
+OUT=""
+QUIET=0
+TARGET=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --commit)   COMMIT="${2:?--commit needs a value}"; shift 2 ;;
+    --worktree) WORKTREE=1; shift ;;
+    --dir)      DIR="${2:?--dir needs a value}"; DIR="${DIR%/}"; shift 2 ;;
+    --out)      OUT="${2:?--out needs a value}"; shift 2 ;;
+    -q|--quiet) QUIET=1; shift ;;
+    -h|--help)  usage; exit 0 ;;
+    -*)         echo "$SELF: unknown option $1" >&2; usage >&2; exit 2 ;;
+    *)          if [ -z "$TARGET" ]; then TARGET="$1"; else echo "$SELF: unexpected argument $1" >&2; exit 2; fi; shift ;;
+  esac
+done
+
+need_jq "$SELF"
+TARGET="${TARGET:-.}"
+[ -d "$TARGET" ] || { echo "$SELF: $TARGET is not a directory" >&2; exit 2; }
+cd "$TARGET"
+OUT="${OUT:-$DIR/edges.json}"
+NOTES="$DIR/03-boundaries.md"
+CIT="$DIR/citations.json"
+IMPORTS="$DIR/metrics/imports.tsv"
+
+IN_GIT=0
+PREFIX=""
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  IN_GIT=1
+  PREFIX="$(git rev-parse --show-prefix)"
+fi
+MODE="worktree"
+if [ "$WORKTREE" -eq 0 ] && [ "$IN_GIT" -eq 1 ]; then
+  if [ -z "$COMMIT" ] && [ -f "$DIR/run.json" ]; then
+    COMMIT="$(jq -r '.target.commit // empty' "$DIR/run.json" 2>/dev/null || true)"
+  fi
+  [ -n "$COMMIT" ] || COMMIT="$(git rev-parse HEAD 2>/dev/null || true)"
+  if [ -n "$COMMIT" ]; then
+    COMMIT="$(git rev-parse --verify -q "$COMMIT^{commit}" || true)"
+    [ -n "$COMMIT" ] || { echo "$SELF: commit not found in this repository" >&2; exit 2; }
+    MODE="commit"
+  fi
+fi
+if [ "$MODE" = "commit" ]; then where="commit ${COMMIT:0:12}"; else where="the working tree"; fi
+
+emit() {
+  if [ "$OUT" = "-" ]; then printf '%s\n' "$1"
+  else mkdir -p "$(dirname "$OUT")"; printf '%s\n' "$1" | write_atomic "$OUT"; fi
+}
+
+[ -f "$NOTES" ] || { echo "$SELF: no $NOTES; run the boundaries step first" >&2; exit 2; }
+[ -f "$CIT" ] || { echo "$SELF: no $CIT; run check-citations first" >&2; exit 2; }
+notes_hash="$(sha256_file "$NOTES")"
+jq -e --arg f "$NOTES" --arg h "$notes_hash" 'any(.files[]?; .path == $f and .sha256 == $h)' "$CIT" >/dev/null \
+  || { echo "$SELF: $CIT doesn't cover the current $NOTES; run check-citations first" >&2; exit 2; }
+for k in edges cycles violations; do
+  jq -e --arg f "$NOTES" --arg k "$k" 'any(.indexes[]?; .notes_file == $f and .kind == $k and .status == "pass")' "$CIT" >/dev/null \
+    || { echo "$SELF: $CIT has no valid $k index for $NOTES; fix the notes so check-citations passes" >&2; exit 2; }
+done
+
+# No measurements (an interactive session, or bin/measure not run): nothing to
+# check against. Say so in the report rather than pretend everything passed.
+if [ ! -f "$IMPORTS" ]; then
+  emit "$(jq -n --arg at "$(now_utc)" --arg why "no $IMPORTS: run bin/measure first" \
+    '{schema_version: 1, generated_by: "bin/check-edges", generated_at: $at, skipped: true, reason: $why}')"
+  echo "edges: not checked ($IMPORTS is missing; run bin/measure first)"
+  exit 0
+fi
+
+W="$(mktemp -d "${TMPDIR:-/tmp}/check-edges.XXXXXX")"
+trap 'rm -rf "$W"' EXIT
+
+# The index rows, as check-citations parsed them.
+jq --arg f "$NOTES" '
+  [.indexes[] | select(.notes_file == $f)] | map({(.kind): {line, rows}}) | add' "$CIT" > "$W/idx.json"
+
+# Every module the tables name, and whether it exists.
+jq -r '
+  def norm: sub("^\\./"; "") | sub("/+$"; "") | if . == "." then "" else . end;
+  [(.edges.rows, .violations.rows)[] | .from, .to] + [.cycles.rows[].modules[]]
+  | map(norm) | unique[]' "$W/idx.json" > "$W/mods"
+: > "$W/modkinds"
+while IFS= read -r m; do
+  if [ "$MODE" = "commit" ]; then
+    k="$(git cat-file -t "$COMMIT:$PREFIX$m" 2>/dev/null || true)"
+    case "$k" in blob) k=file ;; tree) k=dir ;; *) k=missing ;; esac
+  else
+    if [ -f "${m:-.}" ]; then k=file; elif [ -d "${m:-.}" ]; then k=dir; else k=missing; fi
+  fi
+  printf '%s\t%s\n' "$m" "$k" >> "$W/modkinds"
+done < "$W/mods"
+
+report="$(
+  jq -n \
+    --slurpfile idx "$W/idx.json" \
+    --rawfile imports "$IMPORTS" \
+    --rawfile modkinds "$W/modkinds" \
+    --arg mode "$MODE" --arg commit "$COMMIT" --arg prefix "$PREFIX" \
+    --arg notes "$NOTES" --arg imports_path "$IMPORTS" \
+    --arg imports_sha "$(sha256_file "$IMPORTS")" --arg at "$(now_utc)" '
+  def norm: sub("^\\./"; "") | sub("/+$"; "") | if . == "." then "" else . end;
+  def under($m): . as $p | ($m == "" or $p == $m or ($p | startswith($m + "/")));
+  def cite: capture("^(?<p>.*):(?<s>[0-9]+)(-(?<e>[0-9]+))?$")
+    | {path: (.p | norm), start: (.s | tonumber), end: ((.e // .s) | tonumber)};
+
+  $idx[0] as $ix
+  | ($modkinds | split("\n") | map(select(length > 0) | split("\t") | {(.[0]): .[1]}) | add // {}) as $kinds
+  | ($kinds | keys) as $mods
+  # Longest named module containing a path, or null.
+  | def modof: . as $p | [$mods[] | select(. as $m | $p | under($m))] | max_by(length);
+
+  ($imports | split("\n") | .[1:] | map(select(length > 0) | split("\t")
+     | {from: (.[0] | norm), line: (.[1] | tonumber), target: .[2], resolved: (.[3] | norm), kind: .[4]})) as $imp
+  | (reduce $imp[] as $r ({}; .[$r.from + ":" + ($r.line | tostring)] += [$r])) as $byline
+
+  # What a cited line imports, judged against a claimed from and to.
+  | def judge($from; $to; $c):
+      ($c | cite) as $c
+      | if ($c.path | under($from) | not) then {result: "fail", reason: "\($c.path) is not inside \($from)"}
+        else
+          [range($c.start; ([$c.end, $c.start + 200] | min) + 1) as $l | ($byline[$c.path + ":" + ($l | tostring)] // [])[]] as $rows
+          | if ($rows | length) == 0 then {result: "none"}
+            elif any($rows[]; .kind == "internal" and (.resolved | under($to))) then
+              {result: "confirmed", imports: ([$rows[] | select(.kind == "internal" and (.resolved | under($to)))][0] | {line, target, resolved})}
+            else ($rows[0]) as $r
+              | {result: "contradicted", imports: ($r | {line, target, resolved, kind}),
+                 reason: "imports.tsv has this line importing \($r.target) (\($r.kind)\(if $r.resolved != "" then ", " + $r.resolved else "" end)), not \($to)"}
+            end
+        end;
+
+  # The measured module graph: internal imports between two named modules.
+  ([$imp[] | select(.kind == "internal" and .resolved != "")
+     | {a: (.from | modof), b: (.resolved | modof), ex: "\(.from):\(.line)"}]) as $mapped
+  | ([$mapped[] | select(.a != null and .b != null and .a != .b)]
+     | group_by([.a, .b]) | map({from: .[0].a, to: .[0].b, imports: length, example: .[0].ex})) as $g
+  | ([$imp[] | select(.kind == "internal")] | length) as $n_internal
+  | ([$mapped[] | select(.a == null or .b == null)] | length) as $n_outside
+  | ($g | map({(.from + "\u0000" + .to): true}) | add // {}) as $gset
+
+  # Edge rows.
+  | ([$ix.edges.rows[] | (.from | norm) as $f | (.to | norm) as $t
+      | judge($f; $t; .example) as $j
+      | {from: $f, to: $t, example, measured,
+         status: (if $j.result == "fail" then "fail"
+                  elif $j.result == "contradicted" then "contradicted"
+                  elif $j.result == "confirmed" then "confirmed"
+                  elif .measured == "yes" then "no-import-at-line"
+                  else "unverified" end),
+         reason: (if $j.result == "none" and .measured == "yes" then "no import in imports.tsv at \(.example)"
+                  elif $j.result == "none" then "estimated, and the line is not a measured import"
+                  else $j.reason end),
+         imports: $j.imports}]) as $edges
+  | ($edges | map({(.from + "\u0000" + .to): true}) | add // {}) as $eset
+
+  | ([$g[] | select($eset[.from + "\u0000" + .to] | not)]) as $omitted
+
+  # Violation rows.
+  | ([$ix.violations.rows[] | (.from | norm) as $f | (.to | norm) as $t
+      | judge($f; $t; .location) as $j
+      | {from: $f, to: $t, location, kind,
+         status: (if $j.result == "none" then "unverified" else $j.result end),
+         reason: (if $j.result == "none" then "the line is not a measured import (the reach may be by reflection, config, or a missed import)" else $j.reason end),
+         imports: $j.imports}]) as $violations
+
+  # Cycles the notes claim: every step must be measured or in the edge table.
+  | ([$ix.cycles.rows[] | select((.modules | length) > 0) | (.modules | map(norm)) as $ms
+      | [range(0; ($ms | length) - 1) as $i | {from: $ms[$i], to: $ms[$i + 1]}
+         | . + {in: (if $gset[.from + "\u0000" + .to] then "measured"
+                     elif $eset[.from + "\u0000" + .to] then "edge-table"
+                     else "neither" end)}] as $steps
+      | {modules: $ms, steps: $steps,
+         status: (if any($steps[]; .in == "neither") then "fail"
+                  elif any($steps[]; .in == "edge-table") then "estimated" else "confirmed" end),
+         reason: (if any($steps[]; .in == "neither")
+                  then "\([$steps[] | select(.in == "neither") | "\(.from) -> \(.to)"] | join(", ")) is neither in imports.tsv nor in the edge table"
+                  else null end)}]) as $cycles
+
+  # Strongly connected components of the measured graph, by reachability.
+  | ($g | reduce .[] as $e ({}; .[$e.from] += [$e.to])) as $adj
+  | ([$g[] | .from, .to] | unique) as $nodes
+  | ($nodes | map({(.): ($adj[.] // [])}) | add // {}) as $reach0
+  | def grow: . as $r | reduce $nodes[] as $n ($r; .[$n] = ((.[$n] + [.[$n][] as $m | $r[$m][]]) | unique));
+    ($reach0 | until(grow == .; grow)) as $reach
+  | ([$nodes[] | select(. as $n | $reach[$n] | index([$n]))
+      | . as $n | ([$n] + [$reach[$n][] | select(. as $m | $reach[$m] | index([$n]))]) | unique] | unique) as $sccs
+  # One example cycle per component: walk the first successor inside it until a module repeats.
+  | def example($s):
+      [$s[0]] | until(.[-1] as $l | (.[:-1] | index([$l])) != null;
+        . + [([$adj[.[-1]][] | select(. as $m | $s | index([$m]))] | sort)[0]])
+      | (.[-1]) as $l | .[(.[:-1] | index([$l])):];
+    ([$sccs[] | . as $s
+      | select(any($cycles[] | select(.status != "fail"); all(.modules[]; . as $m | $s | index([$m]))) | not)
+      | {modules: $s, example: example($s)}]) as $missed
+
+  | ([$kinds | to_entries[] | select(.value == "missing") | .key]) as $missing_mods
+  | ([$mods[] as $a | $mods[] as $b | select($a != $b and ($b | under($a))) | {outer: $a, inner: $b}]) as $nested
+
+  | {
+      schema_version: 1,
+      generated_by: "bin/check-edges",
+      generated_at: $at,
+      skipped: false,
+      notes_file: $notes,
+      imports: {path: $imports_path, sha256: $imports_sha, internal_rows: $n_internal, outside_named_modules: $n_outside},
+      resolved_against: (if $mode == "commit" then {kind: "git-commit", commit: $commit, repo_prefix: $prefix} else {kind: "working-tree"} end),
+      meaning: "confirmed means imports.tsv agrees with the notes. imports.tsv is a regex heuristic, so this checks the notes against the measurement, not against the truth. unverified means not checked, not wrong.",
+      modules: ($kinds | to_entries | map({module: .key, kind: .value})),
+      nested_modules: $nested,
+      edges: $edges,
+      violations: $violations,
+      cycles: $cycles,
+      measured_graph: $g,
+      omitted_edges: $omitted,
+      missed_cycles: $missed,
+      summary: {
+        modules_missing: ($missing_mods | length),
+        edges: ($edges | length),
+        edges_confirmed: ([$edges[] | select(.status == "confirmed")] | length),
+        edges_unverified: ([$edges[] | select(.status == "unverified")] | length),
+        violations: ($violations | length),
+        violations_confirmed: ([$violations[] | select(.status == "confirmed")] | length),
+        violations_unverified: ([$violations[] | select(.status == "unverified")] | length),
+        cycles: ($cycles | length),
+        measured_edges: ($g | length),
+        omitted_edges: ($omitted | length),
+        missed_cycles: ($missed | length),
+        failed: (($missing_mods | length)
+          + ([$edges[] | select(.status == "fail" or .status == "contradicted" or .status == "no-import-at-line")] | length)
+          + ([$violations[] | select(.status == "fail" or .status == "contradicted")] | length)
+          + ([$cycles[] | select(.status == "fail")] | length))
+      }
+    }'
+)"
+
+emit "$report"
+
+if [ "$OUT" = "-" ]; then exec 3>&2; else exec 3>&1; fi
+{
+printf '%s' "$report" | jq -r --arg where "$where" '.summary as $s |
+  "edges: \($s.edges) in the notes, \($s.edges_confirmed) confirmed by imports.tsv, \($s.edges_unverified) estimated and unverified; \($s.violations) violation(s), \($s.violations_confirmed) confirmed; \($s.cycles) cycle(s); \($s.failed) failed (modules checked against \($where))"'
+printf '%s' "$report" | jq -r --arg n "$NOTES" '
+  (.modules[] | select(.kind == "missing") | "  FAIL \($n)  module \(.module) does not exist"),
+  (.edges[] | select(.status == "fail" or .status == "contradicted" or .status == "no-import-at-line") | "  FAIL \($n)  edge \(.from) -> \(.to) at \(.example): \(.reason)"),
+  (.violations[] | select(.status == "fail" or .status == "contradicted") | "  FAIL \($n)  violation \(.from) -> \(.to) at \(.location): \(.reason)"),
+  (.cycles[] | select(.status == "fail") | "  FAIL \($n)  cycle \(.modules | join(" -> ")): \(.reason)"),
+  (.omitted_edges[] | "  warn: imports.tsv has \(.from) -> \(.to) (\(.imports) import(s), e.g. \(.example)); the edge table omits it"),
+  (.missed_cycles[] | "  warn: the measured imports form a cycle the notes do not report: \(.example | join(" -> "))"),
+  (.nested_modules[] | "  warn: module \(.inner) is inside module \(.outer); imports map to the innermost, so edges may be reported as omitted")'
+if [ "$QUIET" -eq 0 ]; then
+  printf '%s' "$report" | jq -r '
+    (.edges[] | select(.status == "unverified") | "  note: estimated edge \(.from) -> \(.to) at \(.example) is not a measured import"),
+    (.violations[] | select(.status == "unverified") | "  note: violation \(.from) -> \(.to) at \(.location) is not a measured import"),
+    "  note: \(.imports.outside_named_modules) of \(.imports.internal_rows) internal imports fall outside the named modules"'
+fi
+} >&3
+
+[ "$(printf '%s' "$report" | jq '.summary.failed')" -eq 0 ] || exit 1
+exit 0

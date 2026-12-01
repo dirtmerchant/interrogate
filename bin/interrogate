@@ -54,7 +54,7 @@ Options:
   --require-provider name
                      Refuse to start unless the model provider is this one:
                      anthropic, bedrock, google-cloud, foundry, or other.
-  --no-verify        Don't run check-citations after each step.
+  --no-verify        Don't run check-citations after each step, or check-edges after boundaries.
   --run-dir dir      Write notes, metrics, and run.json to dir (relative to
                      target-dir, default .interrogate) instead. Use one per
                      run to compare runs with bin/compare-runs.
@@ -164,6 +164,7 @@ cd "$TARGET"
 TARGET_ABS="$(pwd -P)"
 RUN_JSON="$OUT/run.json"
 CIT_JSON="$OUT/citations.json"
+EDGES_JSON="$OUT/edges.json"
 
 # ---------------------------------------------------------------------------
 # --verify: recompute the hash of every file run.json recorded and report any
@@ -198,7 +199,8 @@ do_verify() {
     + (if .architecture_md.sha256 then {"ARCHITECTURE.md": .architecture_md.sha256} else {} end)
     + ((.measurements.outputs // []) | map({(.path): .sha256}) | add // {})
     + (if (.citation_checks | length) > 0 then {($cit): .citation_checks[-1].citations_json_sha256} else {} end)
-    | to_entries[] | "\(.key)\t\(.value)"' --arg cit "$CIT_JSON" "$RUN_JSON")"
+    + (if ((.edge_checks // []) | length) > 0 then {($edges): .edge_checks[-1].edges_json_sha256} else {} end)
+    | to_entries[] | "\(.key)\t\(.value)"' --arg cit "$CIT_JSON" --arg edges "$EDGES_JSON" "$RUN_JSON")"
 
   while IFS='	' read -r path want; do
     [ -n "$path" ] || continue
@@ -534,11 +536,15 @@ rj_write() {
   RUN_HASH="$(sha256_file "$RUN_JSON")"
 }
 
+# cit_check also guards edges.json, which the runner writes the same way.
 CIT_HASH=""
+EDGES_HASH=""
 cit_check() {
-  [ -n "$CIT_HASH" ] || return 0
-  if [ ! -f "$CIT_JSON" ] || [ "$(sha256_file "$CIT_JSON")" != "$CIT_HASH" ]; then
+  if [ -n "$CIT_HASH" ] && { [ ! -f "$CIT_JSON" ] || [ "$(sha256_file "$CIT_JSON")" != "$CIT_HASH" ]; }; then
     die "$CIT_JSON changed while the runner was not writing it. Only the runner may write it; stopping."
+  fi
+  if [ -n "$EDGES_HASH" ] && { [ ! -f "$EDGES_JSON" ] || [ "$(sha256_file "$EDGES_JSON")" != "$EDGES_HASH" ]; }; then
+    die "$EDGES_JSON changed while the runner was not writing it. Only the runner may write it; stopping."
   fi
 }
 
@@ -720,7 +726,7 @@ fi
 # read-only, dontAsk denies it and the step works with less history.
 BASE_ALLOW="Edit(/$OUT/**)"
 # The runner's own records. A deny rule wins over the allow above.
-BASE_DENY="Edit(/$RUN_JSON),Edit(/$CIT_JSON),Edit(/$OUT/metrics/**)"
+BASE_DENY="Edit(/$RUN_JSON),Edit(/$CIT_JSON),Edit(/$EDGES_JSON),Edit(/$OUT/metrics/**)"
 METRICS="$OUT/metrics"
 
 # ---------------------------------------------------------------------------
@@ -807,6 +813,7 @@ if [ "$DRY" -eq 0 ]; then
         runner_commits: [],
         steps: [],
         citation_checks: [],
+        edge_checks: [],
         architecture_md: {sha256: null, written_by_run: false}
       }' | write_atomic "$RUN_JSON"
     RUN_HASH="$(sha256_file "$RUN_JSON")"
@@ -816,6 +823,7 @@ if [ "$DRY" -eq 0 ]; then
   fi
   INVOCATION="$(jq '.invocations | length - 1' "$RUN_JSON")"
   [ -f "$CIT_JSON" ] && CIT_HASH="$(sha256_file "$CIT_JSON")"
+  [ -f "$EDGES_JSON" ] && EDGES_HASH="$(sha256_file "$EDGES_JSON")"
 fi
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/interrogate.XXXXXX")"
@@ -825,7 +833,7 @@ trap 'rm -rf "$WORK"' EXIT
 snapshot() {
   : > "$1"
   [ -d "$OUT" ] || return 0
-  find "$OUT" -type f ! -path "$RUN_JSON" ! -path "$CIT_JSON" ! -path "$METRICS/*" ! -name '*.tmp.*' -print | LC_ALL=C sort | while IFS= read -r f; do
+  find "$OUT" -type f ! -path "$RUN_JSON" ! -path "$CIT_JSON" ! -path "$EDGES_JSON" ! -path "$METRICS/*" ! -name '*.tmp.*' -print | LC_ALL=C sort | while IFS= read -r f; do
     printf '%s\t%s\n' "$f" "$(sha256_file "$f")"
   done > "$1"
 }
@@ -899,6 +907,37 @@ run_citation_check() {
     }]' --slurpfile cj "$CIT_JSON" --arg scope "$scope" --argjson inv "$INVOCATION" --arg h "$CIT_HASH"
   return "$rc"
 }
+
+# Run check-edges on the boundaries notes and record the result. Returns its
+# exit status. Run it only after a citation check of those notes passed: it
+# reads the findings indexes from citations.json.
+run_edge_check() {
+  local scope="$1" args=(--quiet --dir "$OUT" --out "$EDGES_JSON") rc
+  if [ "$IN_GIT" -eq 1 ]; then
+    args+=(--commit "$(jq -r '.target.commit' "$RUN_JSON")")
+  else
+    args+=(--worktree)
+  fi
+  cit_check
+  set +e
+  "$PLUGIN_ROOT/bin/check-edges" "${args[@]}" .
+  rc=$?
+  set -e
+  [ "$rc" -le 1 ] || die "check-edges failed to run (exit $rc)"
+  EDGES_HASH="$(sha256_file "$EDGES_JSON")"
+  rj_write '$ej[0] as $e | .edge_checks = ((.edge_checks // []) + [{
+      at: $e.generated_at, scope: $scope, invocation: $inv,
+      skipped: $e.skipped, reason: ($e.reason // null),
+      resolved_against: ($e.resolved_against // null),
+      imports_sha256: ($e.imports.sha256 // null),
+      summary: ($e.summary // null),
+      edges_json_sha256: $h
+    }])' --slurpfile ej "$EDGES_JSON" --arg scope "$scope" --argjson inv "$INVOCATION" --arg h "$EDGES_HASH"
+  return "$rc"
+}
+
+EDGE_FAIL_MSG="the boundaries notes contradict the measured imports (listed above; details in $EDGES_JSON). Stopping before the next step.
+  Fix the notes by hand, or re-run the step with --steps boundaries --force. --no-verify skips this check."
 
 # Compare the provider the run reported with the static detection.
 # modelUsage[].provider is not a documented field; it was observed in Claude
@@ -1025,7 +1064,7 @@ run_step() {
   # Files the step wrote: new, changed, or rewritten (newer than the marker).
   snapshot "$WORK/after"
   outputs="$(
-    { find "$OUT" -type f -newer "$WORK/marker" ! -path "$RUN_JSON" ! -path "$CIT_JSON" ! -path "$METRICS/*" ! -name '*.tmp.*' -print 2>/dev/null
+    { find "$OUT" -type f -newer "$WORK/marker" ! -path "$RUN_JSON" ! -path "$CIT_JSON" ! -path "$EDGES_JSON" ! -path "$METRICS/*" ! -name '*.tmp.*' -print 2>/dev/null
       awk -F'\t' 'NR == FNR { b[$1] = $2; next } b[$1] != $2 { print $1 }' "$WORK/before" "$WORK/after"
     } | LC_ALL=C sort -u | while IFS= read -r f; do
       [ -f "$f" ] && printf '%s\t%s\n' "$f" "$(sha256_file "$f")"
@@ -1102,6 +1141,9 @@ run_step() {
 
   if [ "$NO_VERIFY" -eq 1 ]; then
     rj_write '.steps[(.steps | length) - 1].citations = {skipped: true, reason: "--no-verify"}'
+    if [ "$step" = "boundaries" ]; then
+      rj_write '.steps[(.steps | length) - 1].edges = {skipped: true, reason: "--no-verify"}'
+    fi
   else
     echo "== $step: checking citations"
     if run_citation_check "after $step"; then crc=0; else crc=1; fi
@@ -1109,6 +1151,12 @@ run_step() {
     if [ "$crc" -ne 0 ]; then
       die "the notes have citations that don't resolve or a findings index that isn't valid (listed above; details in $CIT_JSON). Stopping before the next step.
   Fix the notes by hand, or re-run the step with --steps $step --force. --no-verify skips this check."
+    fi
+    if [ "$step" = "boundaries" ]; then
+      echo "== $step: checking edges against the measured imports"
+      if run_edge_check "after $step"; then erc=0; else erc=1; fi
+      rj_write '.steps[(.steps | length) - 1].edges = (.edge_checks[-1] | {skipped, summary, edges_json_sha256})'
+      [ "$erc" -eq 0 ] || die "$EDGE_FAIL_MSG"
     fi
   fi
 
@@ -1147,6 +1195,12 @@ if [ "$DRY" -eq 0 ] && [ "$NO_VERIFY" -eq 0 ]; then
     echo "== checking citations in the notes already present"
     run_citation_check "existing notes at start" "${keep[@]}" \
       || die "existing notes have citations that don't resolve or an invalid findings index (listed above). Fix them, re-run those steps with --force, or pass --no-verify."
+    for n in "${keep[@]}"; do
+      if [ "$n" = "$OUT/$(note_for boundaries)" ]; then
+        echo "== checking edges in the boundaries notes already present"
+        run_edge_check "existing notes at start" || die "$EDGE_FAIL_MSG"
+      fi
+    done
   fi
 fi
 
