@@ -1,0 +1,10 @@
+{
+  "name": "fake-agent",
+  "command": ["fake-agent"],
+  "prompt_on_stdin": true,
+  "model": "fake-cli-model",
+  "provider": {"name": "none", "endpoint_host": null, "region": null},
+  "capabilities": {"parallel_subagents": false, "max_context_tokens": 100000},
+  "healthcheck": ["fake-agent-version"],
+  "required_env": []
+}

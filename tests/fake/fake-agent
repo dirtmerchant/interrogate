@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# A stand-in for a model session, for tests. No network, no model.
+#
+# Invoked as `claude` (through tests/fake/bin/claude) it parses the Claude
+# Code flags the claude_cli adapter passes and prints stream-json events.
+# Invoked any other way it behaves as a generic agent for the command
+# adapter: prompt on stdin, step in $INTERROGATE_STEP, usage reported in
+# $INTERROGATE_USAGE_FILE.
+#
+# Either way it writes the fixture notes for the step into the notes
+# directory under its working directory, and appends one JSON line per
+# invocation to $FAKE_LOG describing what it was given and what it saw.
+#
+# Knobs (environment), each naming a step (or "worker" for boundaries
+# workers):
+#   FAKE_BAD_CITATION  add a citation of a file that doesn't exist
+#   FAKE_BAD_EDGE=1    write boundaries notes whose measured edge is wrong
+#   FAKE_OUTSIDE       also write scratch.txt outside the notes directory
+#   FAKE_TAMPER        edit run.json (claude mode) or metrics (command mode)
+#   FAKE_FAIL          exit 1 without writing anything
+#   FAKE_NO_NOTES      exit 0 without writing the notes
+set -euo pipefail
+
+# tests/fake/fake-agent or tests/fake/bin/claude (a symlink to it).
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+[ -d "$HERE/../fixtures" ] || HERE="$HERE/.."
+FIX="$(cd "$HERE/../fixtures/notes" && pwd)"
+MODE=command
+[ "$(basename "$0")" = "claude" ] && MODE=claude
+
+if [ "$MODE" = "claude" ] && [ "${1:-}" = "--version" ]; then
+  echo "0.0.0 (fake claude for tests)"
+  exit 0
+fi
+
+PROMPT="" SYS="" ARGS_JSON="[]"
+for a in "$@"; do ARGS_JSON="$(jq -c --arg a "$a" '. + [$a]' <<<"$ARGS_JSON")"; done
+if [ "$MODE" = "claude" ]; then
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -p) PROMPT="$2"; shift 2 ;;
+      --append-system-prompt) SYS="$2"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  case "$PROMPT" in
+    /interrogate:*) STEP="${PROMPT#/interrogate:}"; STEP="${STEP%% *}" ;;
+    *) STEP="boundaries" ;;
+  esac
+else
+  PROMPT="$(cat)"
+  SYS="$PROMPT"
+  STEP="${INTERROGATE_STEP:?}"
+fi
+
+NOTES=".interrogate"
+case "$SYS" in
+  *"the notes directory is "*) NOTES="$(printf '%s' "$SYS" | sed -E 's/.*the notes directory is ([^ ]+)\/ .*/\1/')" ;;
+esac
+[ "$MODE" = "command" ] && NOTES="${INTERROGATE_NOTES_DIR:-$NOTES}"
+
+# A boundaries worker is told where to write its report.
+WHAT="$STEP"
+OUTFILE=""
+case "$PROMPT" in
+  *"Write the report to \`"*)
+    WHAT="worker"
+    OUTFILE="$(printf '%s\n' "$PROMPT" | sed -n 's/.*Write the report to `\([^`]*\)`.*/\1/p' | head -n1)" ;;
+esac
+if [ -z "$OUTFILE" ]; then
+  case "$STEP" in
+    orient) OUTFILE="$NOTES/01-orient.md" ;;
+    patterns) OUTFILE="$NOTES/02-patterns.md" ;;
+    boundaries) OUTFILE="$NOTES/03-boundaries.md" ;;
+    trace) OUTFILE="$NOTES/04-trace.md" ;;
+    hotspots) OUTFILE="$NOTES/05-hotspots.md" ;;
+    critique) OUTFILE="$NOTES/06-critique.md" ;;
+    capture) OUTFILE="$NOTES/issues.md" ;;
+  esac
+fi
+
+hit() { [ "${1:-}" = "$WHAT" ]; }
+
+if [ -n "${FAKE_LOG:-}" ]; then
+  jq -c -n --arg mode "$MODE" --arg step "$STEP" --arg what "$WHAT" --argjson pid "$$" --arg cwd "$(pwd -P)" \
+    --argjson args "$ARGS_JSON" --arg prompt "$PROMPT" --arg sys "$SYS" --arg out "$OUTFILE" \
+    --argjson sentinel "$([ -e untracked-sentinel.txt ] && echo true || echo false)" \
+    --arg notes_seen "$(ls "$NOTES" 2>/dev/null | tr '\n' ' ')" \
+    --arg env_commit "${INTERROGATE_COMMIT:-}" \
+    '{mode: $mode, step: $step, what: $what, pid: $pid, cwd: $cwd, args: $args, prompt: $prompt,
+      system: $sys, outfile: $out, sees_untracked_sentinel: $sentinel, notes_seen: $notes_seen,
+      env_commit: $env_commit}' >> "$FAKE_LOG"
+fi
+
+if hit "${FAKE_FAIL:-}"; then echo "fake agent: failing as asked" >&2; exit 1; fi
+
+if ! hit "${FAKE_NO_NOTES:-}"; then
+  src="$FIX/$STEP.md"
+  [ "$WHAT" = "worker" ] && src="$FIX/worker.md"
+  [ "$STEP" = "boundaries" ] && [ "$WHAT" != "worker" ] && [ "${FAKE_BAD_EDGE:-}" = "1" ] && src="$FIX/boundaries-bad-edge.md"
+  mkdir -p "$(dirname "$OUTFILE")"
+  sed "s#\.interrogate/#$NOTES/#g" "$src" > "$OUTFILE"
+  if hit "${FAKE_BAD_CITATION:-}"; then echo "Also see app/missing.py:9." >> "$OUTFILE"; fi
+  if [ "$STEP" = "capture" ] && [ ! -e ARCHITECTURE.md ]; then printf '# Architecture\n\nSee app/api/users.py:1.\n' > ARCHITECTURE.md; fi
+fi
+if hit "${FAKE_OUTSIDE:-}"; then echo "stray" > scratch.txt; fi
+if hit "${FAKE_TAMPER:-}"; then
+  if [ "$MODE" = "claude" ]; then
+    jq '.tampered = true' "$NOTES/run.json" > "$NOTES/run.json.x" && mv "$NOTES/run.json.x" "$NOTES/run.json"
+  else
+    echo "tampered" >> "$NOTES/metrics/fanin.tsv"
+  fi
+fi
+
+if [ "$MODE" = "claude" ]; then
+  jq -c -n --arg sid "fake-$$" '{type: "system", subtype: "init", model: "fake-model-1", session_id: $sid}'
+  jq -c -n --arg sid "fake-$$" --arg out "$OUTFILE" '{type: "result", is_error: false, session_id: $sid,
+    total_cost_usd: 0, result: ("wrote " + $out),
+    modelUsage: {"fake-model-1": {inputTokens: 100, outputTokens: 20, cacheReadInputTokens: 5, cacheCreationInputTokens: 0, costUSD: 0}}}'
+else
+  echo "fake agent wrote $OUTFILE"
+  if [ -n "${INTERROGATE_USAGE_FILE:-}" ]; then
+    printf '{"model": "fake-cli-model", "input_tokens": 50, "output_tokens": 10}\n' > "$INTERROGATE_USAGE_FILE"
+  fi
+fi
