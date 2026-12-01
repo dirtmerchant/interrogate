@@ -4,7 +4,7 @@ A Claude Code plugin for assessing the architecture of a codebase you haven't se
 
 It runs seven steps, each in a fresh context window. Every finding has to cite `path:line`, and the steps separate what the code enforces from what it only claims.
 
-> **Status: 0.1.0, not yet run end to end.** The plugin and marketplace manifests pass `claude plugin validate`, and the runner's argument handling, dry run, resume, and failure paths are tested. Orient, patterns, boundaries, trace, and hotspots have been run against a model on small fixtures; critique and capture haven't yet. Expect to adjust the prompts, and please open an issue with what you find.
+> **Status: 0.1.0, not yet run end to end.** The plugin and marketplace manifests pass `claude plugin validate`. `tests/run.sh` covers the runner, both adapters, and the checks against small temporary git fixtures with a fake agent standing in for the model. Orient, patterns, boundaries, trace, and hotspots have been run against a model on small fixtures; critique and capture haven't yet. `check-edges` and the adapter layer are new: they have been run only against fixtures and the fake agent, and no non-Claude agent has been run through the `command` adapter yet. Expect to adjust the prompts, and please open an issue with what you find.
 
 ## Contents
 
@@ -13,6 +13,7 @@ It runs seven steps, each in a fresh context window. Every finding has to cite `
 - [The steps](#the-steps)
 - [What gets written](#what-gets-written)
 - [Running unattended](#running-unattended)
+- [Other agents](#other-agents)
 - [Running interactively](#running-interactively)
 - [What it is allowed to do](#what-it-is-allowed-to-do)
 - [After the run](#after-the-run)
@@ -20,6 +21,7 @@ It runs seven steps, each in a fresh context window. Every finding has to cite `
 - [Repeatability](#repeatability)
 - [Changing the prompts](#changing-the-prompts)
 - [Limits](#limits)
+- [Development](#development)
 - [Sources](#sources)
 
 ## Why seven steps
@@ -133,15 +135,17 @@ bin/measure /path/to/repo-to-assess        # writes .interrogate/metrics/
 
 ### The run record
 
-`run.json`, `citations.json`, `edges.json`, and `metrics/` are written by `bin/interrogate`, never by the model. The model is denied write access to all four, and the runner checks their hashes before and after every step and stops if any changed.
+`run.json`, `citations.json`, `edges.json`, and `metrics/` are written by `bin/interrogate`, never by the model. Under `claude_cli` the model is denied write access to all four; under `command` its changes to them stay in the step's worktree and fail the step. Either way, the runner checks their hashes before and after every step and stops if any changed.
 
 `run.json` (`schema_version: 1`) records:
 
-- **What was assessed:** the target path, the commit SHA at the start, and whether the tree was dirty. A non-git target is recorded as such, with no commit.
-- **What did the assessing:** this plugin's version and commit, a SHA-256 of each `SKILL.md`, and the Claude Code version.
+- **Which run:** a `run_id`, kept when the run is resumed, and the `interrogate_version`.
+- **What was assessed:** the target path, the full commit SHA at the start, and whether the tree was dirty. A non-git target is recorded as such, with no commit.
+- **What did the assessing:** this plugin's version and commit, a SHA-256 of each `SKILL.md`, the adapter (name, version, capabilities, and a hash of its config), and the Claude Code version.
+- **How it was measured:** the hash of every `metrics/` file and of the `bin/measure` script that wrote them.
 - **Where the code went:** the provider (`anthropic`, `bedrock`, `google-cloud`, `foundry`, or `other`), the endpoint host, and the region, each with the setting it came from. Values that can't be determined are recorded as unknown, with the reason. Only host names, regions, and variable names are written: never credentials, tokens, or full URLs.
 - **Under what permissions:** the permission mode, and the exact allow and deny lists for each step.
-- **Each step:** start and end time, exit status, session ID, cost, the model the session actually ran on (from the session itself, not the alias requested), any tool calls that were denied, and a SHA-256 of every file it wrote under `.interrogate/`. `ARCHITECTURE.md` is hashed once a step writes it.
+- **Each step:** the adapter, start and end time, duration, exit status, session ID, cost, token counts where the session reports them, the model the session actually ran on (from the session itself, not the alias requested), any tool calls that were denied, any writes outside the notes, a SHA-256 of the rendered prompt and of the session notes, and a SHA-256 of every file it wrote under `.interrogate/`. `ARCHITECTURE.md` is hashed once a step writes it. Boundaries workers (without subagents) have one entry each, with `part` and `modules`. The full field list is in [docs/adapters.md](docs/adapters.md#runjson-fields-added-for-adapters).
 - **Each citation check:** counts, and the hash of the `citations.json` it produced.
 - **Each edge check:** counts, the hash of the `imports.tsv` it checked against, and the hash of the `edges.json` it produced.
 
@@ -214,7 +218,10 @@ With no `metrics/imports.tsv` (an interactive session without `bin/measure`), it
 ## Running unattended
 
 ```
-Usage: interrogate [options] [target-dir]
+Usage: interrogate [run] [options] [target-dir]
+       interrogate step NAME [options] [target-dir]
+       interrogate check [--run-dir dir] [--check-policy p] [target-dir]
+       interrogate verify [--run-dir dir] [target-dir]
 
   --steps a,b,c      Run only these steps, in the order given.
   --feature "text"   Feature or endpoint for the trace step.
@@ -227,14 +234,22 @@ Usage: interrogate [options] [target-dir]
                      Refuse to start unless the provider is anthropic, bedrock,
                      google-cloud, foundry, or other.
   --no-verify        Don't run check-citations after each step, or check-edges after boundaries.
+  --check-policy p   stop (default) or warn: what a failed check does.
   --trust-notes      Accept notes files that are tracked in the target's git history.
   --effort level     Effort level for every step: low, medium, high, xhigh, or max.
   --run-dir dir      Write this run's notes, metrics, and record to dir (inside the target).
+  --adapter name     claude_cli (default) or command. See Other agents.
+  --adapter-config f Config file for the command adapter.
+  --no-subagents     Run the boundaries sweep as separate sessions.
+  --max-workers n    Most boundaries sessions without subagents (default 6).
+  --keep-logs        Keep each session's raw log in <run-dir>/logs/.
   --dry-run          Print the commands without running them.
-  --verify           Run nothing. Recheck the hashes in run.json.
+  --verify           Run nothing. Recheck the hashes in run.json (same as verify).
 ```
 
-The runner starts a new `claude -p` process for each step. A new process has an empty context window, so this is the unattended equivalent of running `/clear` between steps.
+The runner starts a new `claude -p` process for each step. A new process has an empty context window, so this is the unattended equivalent of running `/clear` between steps. No step resumes another's session: state passes between steps only through the notes files, and each session is told which earlier notes exist and to treat them as leads to confirm against the code, not as facts.
+
+`step NAME` re-runs one step and replaces its notes, the same as `--steps NAME --force`. `check` runs no model. It re-runs `check-citations`, and `check-edges` if the boundaries notes exist, against the commit pinned in `run.json`, and records the result. Use it after editing notes by hand. It still works after `HEAD` has moved, because citations resolve from git's object store at the pinned commit.
 
 Examples:
 
@@ -256,6 +271,9 @@ bin/interrogate --require-provider bedrock ~/src/some-service
 
 # Later: has anything in the record changed since the run?
 bin/interrogate --verify ~/src/some-service
+
+# After editing the notes by hand: do the citations still resolve at the pinned commit?
+bin/interrogate check ~/src/some-service
 ```
 
 Behavior worth knowing:
@@ -275,6 +293,30 @@ Behavior worth knowing:
 - **Findings index.** The patterns, boundaries, and hotspots notes end with fixed-format tables (see [Repeatability](#repeatability) and [Edge checks](#edge-checks)). `check-citations` validates them, and a missing or malformed index stops the run like a broken citation.
 - **Output.** Each step runs with `--output-format stream-json`, which is how the runner gets the session ID, cost, and the model the session ran on. Tool calls are echoed as one-line progress, and the step's final reply is printed when it finishes.
 - **Bash.** The scripts avoid Bash 4 features, so they run on the Bash 3.2 that ships with macOS. They need `git` and `jq`.
+
+### Where the checks stop the run and where they warn
+
+| Check | Stops the run (default) | Reported without stopping |
+| :- | :- | :- |
+| `check-citations`, after every step | any `path:line` that doesn't resolve at the pinned commit; a missing or malformed findings index (patterns, boundaries, hotspots) | `skip` results: citations of the notes themselves rather than the code |
+| `check-edges`, after boundaries | a module that doesn't exist; an example or violation outside its `from` module; a measured edge whose line isn't an import into `to`; a cited line `imports.tsv` resolves elsewhere; a cycle step that is neither measured nor in the edge table | edges and cycles in `imports.tsv` that the notes omit; estimated edges and violations whose line isn't a measured import (`unverified`) |
+| Runner's own records | `run.json`, `citations.json`, `edges.json`, or `metrics/` changed by anything but the runner | |
+| Writes outside the notes | a new change in the target's `git status` (any adapter), or in the step's worktree (`command`) | |
+| Provider | the session reports a provider other than the one detected (`claude_cli`) | |
+
+`--check-policy warn` changes only the first two rows. A failed citation or edge check is printed, recorded in `run.json` under `flagged_checks`, and the run continues. The step entry still holds the failure counts. The other rows always stop the run. `--no-verify` skips the first two checks entirely and records that they were skipped.
+
+Worker reports from a boundaries sweep without subagents (`boundaries.parts/`) aren't checked. Only the combined `03-boundaries.md` is.
+
+## Other agents
+
+The runner starts sessions through an adapter. `claude_cli`, the default, is the behavior described above. `command` runs any agent CLI you describe in a JSON config, with each step in a new detached `git worktree` at the pinned commit. Writes outside the notes are detected afterwards and fail the step; nothing is sandboxed while the agent runs. The provider is what the config declares, not something the runner can check, so `--require-provider` refuses to run with it.
+
+```bash
+bin/interrogate --adapter command --adapter-config ~/agents/my-agent.json ~/src/some-service
+```
+
+When an adapter can't fan out to subagents, the runner splits the boundaries sweep across separate sessions, one after another, and has a final session combine their reports. The `command` adapter has only been run against the fake agent in `tests/`. [docs/adapters.md](docs/adapters.md) covers the config, the adapter contract, what isolation does and doesn't cover, and where each field requested for `run.json` is recorded.
 
 ## Running interactively
 
@@ -433,7 +475,9 @@ Check your edits with:
 claude plugin validate .
 ```
 
-If you add a step, also add it to `ALL_STEPS` and `note_for` in `bin/interrogate`, and have the previous step name it as the next command. Keep the findings index formats in the patterns, boundaries, and hotspots prompts as they are: `check-citations`, `check-edges`, and `compare-runs` parse them.
+The boundaries sweep without subagents uses `prompts/boundaries-worker.md` and `prompts/boundaries-combine.md`. Run `tests/run.sh` after changing the runner or the findings index formats.
+
+If you add a step, also add it to `ALL_STEPS` and `note_for` in `bin/interrogate`, add fixture notes for it in `tests/fixtures/notes/`, and have the previous step name it as the next command. Keep the findings index formats in the patterns, boundaries, and hotspots prompts as they are: `check-citations`, `check-edges`, and `compare-runs` parse them.
 
 Ideas that fit the same shape: a data-model step, a test-strategy step, or a dependency and supply-chain step that asks what is pinned and what has provenance.
 
@@ -446,6 +490,15 @@ Ideas that fit the same shape: a data-model step, a test-strategy step, or a dep
 - **Measurements are partial.** Imports are measured for five language families by pattern matching, and configuration found is not proof of enforcement. See [Measurements](#measurements).
 - **Not yet validated end to end.** Orient, patterns, boundaries, trace, and hotspots have been run against a model, on small fixtures. Critique and capture haven't been yet.
 - **Provider detection is static.** It sees the environment and the settings files it can read, not server-managed settings or MDM profiles. See [the run record](#the-run-record).
+
+## Development
+
+```bash
+tests/run.sh            # every test, about a minute; no model, no network
+tests/run.sh gate       # tests whose name contains "gate"
+```
+
+The tests build small git repositories in a temporary directory and run the real runner, `bin/measure`, `check-citations`, and `check-edges` against them. `tests/fake/fake-agent` stands in for the model. Invoked as `claude` it speaks Claude Code's stream-json; otherwise it acts as a `command` adapter agent, writing fixture notes from `tests/fixtures/notes/`. They cover commit pinning and `run.json`, fresh context per step (separate processes, no resumed session, untracked files invisible to a worktree session), the boundaries fallback without subagents, citation and edge checks under both policies, tampering with the runner's records, writes outside the notes, and adapter healthchecks. They show the runner's plumbing does what it says on these fixtures. They say nothing about the quality of a model's assessment.
 
 ## Sources
 

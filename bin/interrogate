@@ -1,13 +1,21 @@
 #!/usr/bin/env bash
 # Run the architecture interrogation against a repository, one fresh
-# Claude Code session per step. A new process per step is the headless
-# equivalent of running /clear between steps.
+# session per step. A new process per step is the headless equivalent of
+# running /clear between steps. Steps pass state to each other only through
+# the notes files, and each step is told to treat earlier notes as leads to
+# confirm against the code.
+#
+# Sessions are started by an adapter (lib/adapters/, contract in
+# lib/adapter.sh and docs/adapters.md). The default, claude_cli, runs
+# `claude -p` with this plugin's skills, as the runner always has.
 #
 # The runner, not the model, writes the record of the run:
-# .interrogate/run.json (what was assessed, by which plugin and model, where
-# the code was sent, and a hash of every file each step wrote) and
-# .interrogate/citations.json (whether each citation resolves). The model is
-# denied write access to both.
+# .interrogate/run.json (what was assessed, by which plugin, adapter, and
+# model, where the code was sent, and a hash of every file each step wrote),
+# .interrogate/citations.json (whether each citation resolves), and
+# .interrogate/edges.json (whether the boundaries agree with the measured
+# imports). The model is denied write access to all three (claude_cli), or
+# its writes to them are detected and discarded (command).
 #
 # Keep one distinction straight: a model's finding is not evidence. The cited
 # code, at the commit recorded in run.json, is the evidence. The finding
@@ -19,21 +27,45 @@ set -euo pipefail
 PLUGIN_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=../lib/common.sh
 . "$PLUGIN_ROOT/lib/common.sh"
+# shellcheck source=../lib/adapter.sh
+. "$PLUGIN_ROOT/lib/adapter.sh"
 ALL_STEPS="orient patterns boundaries trace hotspots critique capture"
 SCHEMA_VERSION=1
 SELF="interrogate"
 
 usage() {
   cat <<'EOF'
-Usage: interrogate [options] [target-dir]
-       interrogate --verify [target-dir]
+Usage: interrogate [run] [options] [target-dir]
+       interrogate step NAME [options] [target-dir]
+       interrogate check [--run-dir dir] [--check-policy p] [target-dir]
+       interrogate verify [--run-dir dir] [target-dir]
 
-Runs seven read-only assessment steps against target-dir (default: current
-directory). Each step runs in its own Claude Code session and writes its
-findings to <target>/.interrogate/. The last step writes ARCHITECTURE.md.
+run (the default) runs seven read-only assessment steps against target-dir
+(default: current directory). Each step runs in its own session and writes
+its findings to <target>/.interrogate/. The last step writes ARCHITECTURE.md.
 The runner records the run in <target>/.interrogate/run.json.
 
+step NAME runs one step again, replacing its notes (run --steps NAME --force).
+
+check runs no model: it re-runs check-citations, and check-edges when the
+boundaries notes exist, against the commit pinned in run.json, records the
+result, and exits 1 if either fails. HEAD may have moved since the run.
+
+verify (same as --verify) recomputes the hashes recorded in run.json.
+
 Options:
+  --adapter name     How sessions are started: claude_cli (default) or
+                     command. See docs/adapters.md.
+  --adapter-config f JSON config for the command adapter (or set
+                     INTERROGATE_ADAPTER_CONFIG).
+  --check-policy p   stop (default): a failed citation or edge check stops
+                     the run. warn: record it, print it, and continue.
+  --no-subagents     Run the boundaries sweep as separate sessions even if
+                     the adapter supports subagents.
+  --max-workers n    Most boundaries sessions when subagents aren't used
+                     (default 6).
+  --keep-logs        Copy each session's raw log (which can quote code) to
+                     <run-dir>/logs/ and record its hash. Never committed by --commit.
   --steps a,b,c      Run only these steps, in the order given.
                      Steps: orient patterns boundaries trace hotspots critique capture
   --feature "text"   Feature or endpoint for the trace step. If omitted,
@@ -98,10 +130,35 @@ TRUST_NOTES=0
 VERIFY=0
 OUT=".interrogate"
 TARGET=""
+ADAPTER="claude_cli"
+ADAPTER_CONFIG=""
+CHECK_POLICY="stop"
+NO_SUBAGENTS=0
+MAX_WORKERS=6
+KEEP_LOGS=0
+
+# Subcommand. A target directory literally named run, step, check, or verify
+# must be given as ./name.
+CMD="run"
+case "${1:-}" in
+  run)    shift ;;
+  step)   CMD="step"; shift
+          [ $# -gt 0 ] && [ "${1#-}" = "$1" ] || { echo "$SELF: step needs a step name: $ALL_STEPS" >&2; exit 2; }
+          STEPS="$1"; FORCE=1; shift ;;
+  check)  CMD="check"; shift ;;
+  verify) VERIFY=1; shift ;;
+esac
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --steps)            STEPS="$(echo "${2:?--steps needs a value}" | tr ',' ' ')"; shift 2 ;;
+    --adapter)          ADAPTER="${2:?--adapter needs a value}"; shift 2 ;;
+    --adapter-config)   ADAPTER_CONFIG="${2:?--adapter-config needs a value}"; shift 2 ;;
+    --check-policy)     CHECK_POLICY="${2:?--check-policy needs a value}"; shift 2 ;;
+    --no-subagents)     NO_SUBAGENTS=1; shift ;;
+    --max-workers)      MAX_WORKERS="${2:?--max-workers needs a value}"; shift 2 ;;
+    --keep-logs)        KEEP_LOGS=1; shift ;;
+    --steps)            [ "$CMD" != "step" ] || { echo "$SELF: step NAME runs one step; don't also pass --steps" >&2; exit 2; }
+                        STEPS="$(echo "${2:?--steps needs a value}" | tr ',' ' ')"; shift 2 ;;
     --feature)          FEATURE="${2:?--feature needs a value}"; shift 2 ;;
     --force)            FORCE=1; shift ;;
     --commit)           COMMIT=1; shift ;;
@@ -146,6 +203,23 @@ case "$REQUIRE_PROVIDER" in
   *) echo "$SELF: --require-provider must be anthropic, bedrock, google-cloud, foundry, or other" >&2; exit 2 ;;
 esac
 
+case "$CHECK_POLICY" in
+  stop|warn) ;;
+  *) echo "$SELF: --check-policy must be stop or warn" >&2; exit 2 ;;
+esac
+case "$MAX_WORKERS" in
+  ""|*[!0-9]*|0) echo "$SELF: --max-workers must be a whole number of at least 1" >&2; exit 2 ;;
+esac
+
+# Relative config paths are relative to where the runner was started, not to
+# the target, so resolve before cd.
+if [ -n "$ADAPTER_CONFIG" ]; then
+  [ -f "$ADAPTER_CONFIG" ] || { echo "$SELF: --adapter-config $ADAPTER_CONFIG does not exist" >&2; exit 2; }
+  ADAPTER_CONFIG="$(cd "$(dirname "$ADAPTER_CONFIG")" && pwd -P)/$(basename "$ADAPTER_CONFIG")"
+elif [ -n "${INTERROGATE_ADAPTER_CONFIG:-}" ] && [ -f "$INTERROGATE_ADAPTER_CONFIG" ]; then
+  ADAPTER_CONFIG="$(cd "$(dirname "$INTERROGATE_ADAPTER_CONFIG")" && pwd -P)/$(basename "$INTERROGATE_ADAPTER_CONFIG")"
+fi
+
 need_jq "$SELF"
 
 # The notes directory must be a plain relative path inside the target: the
@@ -165,6 +239,7 @@ TARGET_ABS="$(pwd -P)"
 RUN_JSON="$OUT/run.json"
 CIT_JSON="$OUT/citations.json"
 EDGES_JSON="$OUT/edges.json"
+METRICS="$OUT/metrics"
 
 # ---------------------------------------------------------------------------
 # --verify: recompute the hash of every file run.json recorded and report any
@@ -237,274 +312,6 @@ if [ "$VERIFY" -eq 1 ]; then
   if do_verify; then exit 0; else exit 1; fi
 fi
 
-# ---------------------------------------------------------------------------
-# Provider detection. Runs before anything else so that --require-provider
-# refuses before any model session starts and before any code is read.
-#
-# Claude Code picks its provider from environment variables, which can also
-# come from the env block of settings files. Settings-file values override the
-# shell, and managed settings override everything
-# (code.claude.com/docs/en/settings, /env-vars, /amazon-bedrock,
-# /google-vertex-ai, /microsoft-foundry, /llm-gateway). This is a static
-# reading of those sources. Where it can't see a source, or the docs don't
-# say how a conflict resolves, it records unknown rather than guessing. After
-# each step the runner also compares it with what the run itself reported.
-#
-# Only variable names, host names, and region strings are ever recorded.
-# Credential variables are never read.
-# ---------------------------------------------------------------------------
-PROVIDER_KEYS='["CLAUDE_CODE_USE_BEDROCK","CLAUDE_CODE_USE_MANTLE","CLAUDE_CODE_USE_VERTEX","CLAUDE_CODE_USE_FOUNDRY","CLAUDE_CODE_USE_ANTHROPIC_AWS","CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD","CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST","ANTHROPIC_BASE_URL","ANTHROPIC_BEDROCK_BASE_URL","ANTHROPIC_BEDROCK_MANTLE_BASE_URL","ANTHROPIC_VERTEX_BASE_URL","ANTHROPIC_GOOGLE_CLOUD_BASE_URL","ANTHROPIC_FOUNDRY_BASE_URL","ANTHROPIC_FOUNDRY_RESOURCE","ANTHROPIC_AWS_BASE_URL","AWS_REGION","AWS_DEFAULT_REGION","AWS_PROFILE","CLOUD_ML_REGION"]'
-# Keep only the keys above (and Vertex per-model region overrides).
-ENV_FILTER='with_entries(select(.key as $k | (($keys | index($k)) != null) or ($k | startswith("VERTEX_REGION_CLAUDE_"))) | .value |= tostring)'
-
-P_ENV='{}'
-P_SOURCES='[]'
-P_UNREAD='[]'
-P_NOTES='[]'
-
-# Show a path under $HOME as ~/..., so labels don't carry the home directory.
-tildify() {
-  case "$1" in
-    "$HOME"/*) printf '~%s' "${1#"$HOME"}" ;;
-    *) printf '%s' "$1" ;;
-  esac
-}
-
-jarr_add() { jq -c --arg v "$2" '. + [$v]' <<<"$1"; }
-
-# Merge one settings file's env block over what we have. Later layers win.
-add_env_layer() {
-  local label="$1" file="$2" layer
-  [ -e "$file" ] || return 0
-  if [ ! -r "$file" ]; then P_UNREAD="$(jarr_add "$P_UNREAD" "$label (not readable)")"; return 0; fi
-  if layer="$(jq -c --argjson keys "$PROVIDER_KEYS" "(.env // {}) | $ENV_FILTER" "$file" 2>/dev/null)"; then
-    P_ENV="$(jq -c -n --argjson a "$P_ENV" --argjson b "$layer" '$a + $b')"
-    P_SOURCES="$(jarr_add "$P_SOURCES" "$label")"
-  else
-    P_UNREAD="$(jarr_add "$P_UNREAD" "$label (not valid JSON)")"
-  fi
-}
-
-penv() { jq -r --arg k "$1" '.[$k] // ""' <<<"$P_ENV"; }
-
-# on, off, or ambiguous. The docs treat an empty value as unset.
-flag_state() {
-  case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
-    "") echo off ;;
-    1|true|yes|on) echo on ;;
-    0|false|no|off) echo off ;;
-    *) echo ambiguous ;;
-  esac
-}
-
-# host[:port] from a URL. Drops scheme, user info, path, query, and fragment,
-# so a token in a query string or user info can never be recorded.
-url_host() {
-  printf '%s' "$1" | sed -E 's#^[A-Za-z][A-Za-z0-9+.-]*://##; s#[/?\#].*$##; s#^.*@##'
-}
-
-# Region for an AWS profile, from the shared credentials file and then the
-# config file (the order the Bedrock docs give). Prints nothing if not set.
-aws_profile_region() {
-  local prof="$1" f sec r
-  for f in "${AWS_SHARED_CREDENTIALS_FILE:-$HOME/.aws/credentials}" "${AWS_CONFIG_FILE:-$HOME/.aws/config}"; do
-    [ -r "$f" ] || continue
-    sec="$prof"
-    case "$f" in *config) [ "$prof" = "default" ] || sec="profile $prof" ;; esac
-    r="$(awk -v want="$sec" '
-      /^[[:space:]]*\[/ { s = $0; gsub(/^[[:space:]]*\[[[:space:]]*|[[:space:]]*\][[:space:]]*$/, "", s); insec = (s == want); next }
-      insec && /^[[:space:]]*region[[:space:]]*=/ { v = $0; sub(/^[^=]*=[[:space:]]*/, "", v); sub(/[[:space:]]*$/, "", v); print v; exit }
-    ' "$f")"
-    if [ -n "$r" ]; then echo "$r	$f"; return 0; fi
-  done
-}
-
-detect_provider() {
-  local cfg managed d f
-  P_ENV="$(jq -c -n --argjson keys "$PROVIDER_KEYS" "env | $ENV_FILTER")"
-  P_SOURCES='["process environment"]'
-
-  cfg="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
-  add_env_layer "$(tildify "$cfg")/settings.json (user)" "$cfg/settings.json"
-  if [ "$TRUST" -eq 1 ]; then
-    add_env_layer ".claude/settings.json (project)" ".claude/settings.json"
-    add_env_layer ".claude/settings.local.json (local)" ".claude/settings.local.json"
-  fi
-  case "$(uname -s)" in
-    Darwin) managed="/Library/Application Support/ClaudeCode" ;;
-    *)      managed="/etc/claude-code" ;;
-  esac
-  add_env_layer "$managed/managed-settings.json (managed)" "$managed/managed-settings.json"
-  if [ -d "$managed/managed-settings.d" ]; then
-    for f in "$managed/managed-settings.d"/*.json; do
-      [ -f "$f" ] && add_env_layer "$f (managed drop-in)" "$f"
-    done
-  fi
-  # Sources the runner cannot read. A macOS configuration profile outranks
-  # the managed file. The path checked is the standard macOS managed
-  # preferences location, which the Claude Code docs do not state.
-  P_INCOMPLETE=0
-  for d in "/Library/Managed Preferences/com.anthropic.claudecode.plist" "/Library/Managed Preferences/$(id -un)/com.anthropic.claudecode.plist"; do
-    if [ -e "$d" ]; then
-      P_UNREAD="$(jarr_add "$P_UNREAD" "macOS configuration profile at $d (present, not parsed)")"
-      P_INCOMPLETE=1
-    fi
-  done
-  P_UNREAD="$(jarr_add "$P_UNREAD" "server-managed settings, if any (fetched by Claude Code at startup; not visible to the runner)")"
-
-  local b m v gc fo aws groups="" n=0 amb=""
-  b="$(flag_state "$(penv CLAUDE_CODE_USE_BEDROCK)")"
-  m="$(flag_state "$(penv CLAUDE_CODE_USE_MANTLE)")"
-  v="$(flag_state "$(penv CLAUDE_CODE_USE_VERTEX)")"
-  gc="$(flag_state "$(penv CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD)")"
-  fo="$(flag_state "$(penv CLAUDE_CODE_USE_FOUNDRY)")"
-  aws="$(flag_state "$(penv CLAUDE_CODE_USE_ANTHROPIC_AWS)")"
-  for pair in "CLAUDE_CODE_USE_BEDROCK:$b" "CLAUDE_CODE_USE_MANTLE:$m" "CLAUDE_CODE_USE_VERTEX:$v" "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD:$gc" "CLAUDE_CODE_USE_FOUNDRY:$fo" "CLAUDE_CODE_USE_ANTHROPIC_AWS:$aws"; do
-    case "$pair" in *:ambiguous) amb="$amb ${pair%:*}" ;; esac
-  done
-  if [ "$b" = on ] || [ "$m" = on ]; then groups="$groups bedrock"; n=$((n + 1)); fi
-  if [ "$v" = on ];  then groups="$groups vertex"; n=$((n + 1)); fi
-  if [ "$gc" = on ]; then groups="$groups google-cloud-anthropic"; n=$((n + 1)); fi
-  if [ "$fo" = on ]; then groups="$groups foundry"; n=$((n + 1)); fi
-  if [ "$aws" = on ]; then groups="$groups claude-platform-aws"; n=$((n + 1)); fi
-
-  P_ID="unknown"; P_VARIANT=""; P_REASON=""
-  P_HOST=""; P_HOST_SRC=""; P_REGION=""; P_REGION_SRC=""; P_EXTRA='{}'
-  if [ -n "$(penv CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST)" ]; then
-    P_REASON="CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST is set: the host application chooses the provider, which the runner cannot see"
-  elif [ -n "$amb" ]; then
-    P_REASON="neither on nor off:$amb"
-  elif [ "$n" -gt 1 ]; then
-    P_REASON="more than one provider selected:$groups; the docs don't say which wins"
-  else
-    case "$groups" in
-      " bedrock")
-        P_ID="bedrock"
-        if [ "$b" = on ] && [ "$m" = on ]; then
-          P_VARIANT="invoke+mantle"
-          P_NOTES="$(jarr_add "$P_NOTES" "Bedrock and Mantle are both on: Mantle-format model IDs go to Mantle, all others to the Invoke API")"
-        elif [ "$m" = on ]; then
-          P_VARIANT="mantle"
-        fi
-        if [ "$P_VARIANT" = "mantle" ]; then
-          set_host ANTHROPIC_BEDROCK_MANTLE_BASE_URL
-        else
-          set_host ANTHROPIC_BEDROCK_BASE_URL
-          if [ "$P_VARIANT" = "invoke+mantle" ] && [ -n "$(penv ANTHROPIC_BEDROCK_MANTLE_BASE_URL)" ]; then
-            P_EXTRA="$(jq -c -n --arg h "$(url_host "$(penv ANTHROPIC_BEDROCK_MANTLE_BASE_URL)")" '{mantle_endpoint_host: $h, mantle_endpoint_source: "ANTHROPIC_BEDROCK_MANTLE_BASE_URL"}')"
-          fi
-        fi
-        set_aws_region ;;
-      " claude-platform-aws")
-        P_ID="other"; P_VARIANT="claude-platform-aws"
-        if [ -n "$(penv ANTHROPIC_AWS_BASE_URL)" ]; then
-          set_host ANTHROPIC_AWS_BASE_URL; set_aws_region
-        else
-          set_aws_region
-          P_HOST="aws-external-anthropic.$P_REGION.api.aws"
-          P_HOST_SRC="documented default for Claude Platform on AWS, built from the region"
-        fi ;;
-      " vertex")
-        P_ID="google-cloud"; P_VARIANT="vertex"
-        set_host ANTHROPIC_VERTEX_BASE_URL
-        if [ -n "$(penv CLOUD_ML_REGION)" ]; then
-          P_REGION="$(penv CLOUD_ML_REGION)"; P_REGION_SRC="CLOUD_ML_REGION"
-        else
-          P_REGION="us-east5"; P_REGION_SRC="documented fallback when CLOUD_ML_REGION is unset"
-        fi
-        P_EXTRA="$(jq -c '{region_overrides: (with_entries(select(.key | startswith("VERTEX_REGION_CLAUDE_"))))}' <<<"$P_ENV")" ;;
-      " google-cloud-anthropic")
-        P_ID="google-cloud"; P_VARIANT="anthropic-managed"
-        set_host ANTHROPIC_GOOGLE_CLOUD_BASE_URL
-        P_REGION="unknown"; P_REGION_SRC="not determined: the runner does not know how this variant sets a region" ;;
-      " foundry")
-        P_ID="foundry"
-        if [ -n "$(penv ANTHROPIC_FOUNDRY_BASE_URL)" ]; then
-          set_host ANTHROPIC_FOUNDRY_BASE_URL
-        elif [ -n "$(penv ANTHROPIC_FOUNDRY_RESOURCE)" ]; then
-          case "$(penv ANTHROPIC_FOUNDRY_RESOURCE)" in
-            *[!A-Za-z0-9-]*) P_HOST="unknown"; P_HOST_SRC="ANTHROPIC_FOUNDRY_RESOURCE is not a plain resource name" ;;
-            *) P_HOST="$(penv ANTHROPIC_FOUNDRY_RESOURCE).services.ai.azure.com"
-               P_HOST_SRC="derived from ANTHROPIC_FOUNDRY_RESOURCE, using the URL form in the Foundry setup docs" ;;
-          esac
-        else
-          P_HOST="unknown"; P_HOST_SRC="neither ANTHROPIC_FOUNDRY_BASE_URL nor ANTHROPIC_FOUNDRY_RESOURCE is set"
-        fi
-        P_REGION_SRC="n/a: Foundry has no region setting; the resource determines it" ;;
-      "")
-        if [ -n "$(penv ANTHROPIC_BASE_URL)" ]; then
-          set_host ANTHROPIC_BASE_URL
-          if [ "$P_HOST" = "api.anthropic.com" ]; then
-            P_ID="anthropic"
-          else
-            P_ID="other"; P_VARIANT="gateway"
-          fi
-        else
-          P_ID="anthropic"
-          P_HOST_SRC="provider default (no endpoint override set)"
-        fi
-        P_REGION_SRC="n/a" ;;
-    esac
-    if [ "$P_ID" != "anthropic" ] && [ "$P_ID" != "other" ] && [ -n "$(penv ANTHROPIC_BASE_URL)" ]; then
-      P_NOTES="$(jarr_add "$P_NOTES" "ANTHROPIC_BASE_URL is also set (host $(url_host "$(penv ANTHROPIC_BASE_URL)")); the runner does not know whether $P_ID uses it")"
-    fi
-  fi
-
-  PROVIDER_JSON="$(jq -c -n \
-    --arg id "$P_ID" --arg variant "$P_VARIANT" --arg reason "$P_REASON" \
-    --arg host "$P_HOST" --arg hsrc "$P_HOST_SRC" \
-    --arg region "$P_REGION" --arg rsrc "$P_REGION_SRC" \
-    --argjson sources "$P_SOURCES" --argjson unread "$P_UNREAD" --argjson notes "$P_NOTES" \
-    --argjson extra "$P_EXTRA" --argjson incomplete "$P_INCOMPLETE" \
-    --arg required "$REQUIRE_PROVIDER" \
-    --argjson vars "$(jq -c 'keys' <<<"$P_ENV")" '
-    def nz: if . == "" then null else . end;
-    {
-      detected: $id,
-      variant: ($variant | nz),
-      unknown_reason: ($reason | nz),
-      endpoint_host: ($host | nz),
-      endpoint_source: ($hsrc | nz),
-      region: ($region | nz),
-      region_source: ($rsrc | nz),
-      method: "static reading of environment and settings files before the run",
-      variables_seen: $vars,
-      sources_read: $sources,
-      sources_not_read: $unread,
-      detection_complete: ($incomplete == 0),
-      notes: $notes,
-      required: ($required | nz)
-    } + $extra')"
-}
-
-set_host() {
-  local var="$1" val
-  val="$(penv "$var")"
-  if [ -n "$val" ]; then
-    P_HOST="$(url_host "$val")"; P_HOST_SRC="$var"
-  else
-    P_HOST=""; P_HOST_SRC="provider default ($var not set; the docs don't state the default host)"
-  fi
-}
-
-set_aws_region() {
-  local pr
-  if [ -n "$(penv AWS_REGION)" ]; then
-    P_REGION="$(penv AWS_REGION)"; P_REGION_SRC="AWS_REGION"
-  elif [ -n "$(penv AWS_DEFAULT_REGION)" ]; then
-    P_REGION="$(penv AWS_DEFAULT_REGION)"; P_REGION_SRC="AWS_DEFAULT_REGION"
-  else
-    local prof
-    prof="$(penv AWS_PROFILE)"; prof="${prof:-default}"
-    pr="$(aws_profile_region "$prof")"
-    if [ -n "$pr" ]; then
-      P_REGION="${pr%%	*}"; P_REGION_SRC="AWS profile '$prof' in $(tildify "${pr#*	}")"
-    else
-      P_REGION="us-east-1"; P_REGION_SRC="documented fallback: no AWS_REGION, AWS_DEFAULT_REGION, or profile region"
-    fi
-  fi
-}
-
 print_provider() {
   jq -r '
     "   provider: \(.detected)\(if .variant then " (\(.variant))" else "" end)",
@@ -547,21 +354,167 @@ cit_check() {
     die "$EDGES_JSON changed while the runner was not writing it. Only the runner may write it; stopping."
   fi
 }
+# The metrics must be exactly what bin/measure wrote. A step that changed
+# them could make its own numbers agree with its findings.
+metrics_check() {
+  [ "$IN_GIT" -eq 1 ] || return 0
+  local path want
+  while IFS='	' read -r path want; do
+    [ -n "$path" ] || continue
+    if [ ! -f "$path" ] || [ "$(sha256_file "$path")" != "$want" ]; then
+      die "$path no longer matches what bin/measure wrote. Only the runner may write $METRICS/; stopping."
+    fi
+  done <<<"$(jq -r '(.measurements.outputs // [])[] | "\(.path)\t\(.sha256)"' "$RUN_JSON")"
+}
+
+# Run check-citations and record the result. Returns its exit status.
+run_citation_check() {
+  local scope="$1"; shift
+  local args=(--quiet --dir "$OUT" --out "$CIT_JSON") rc
+  if [ "$IN_GIT" -eq 1 ]; then
+    args+=(--commit "$(jq -r '.target.commit' "$RUN_JSON")")
+  else
+    args+=(--worktree)
+  fi
+  if jq -e '.architecture_md.written_by_run == true' "$RUN_JSON" >/dev/null; then
+    args+=(--include ARCHITECTURE.md)
+  fi
+  cit_check
+  set +e
+  "$PLUGIN_ROOT/bin/check-citations" "${args[@]}" . "$@"
+  rc=$?
+  set -e
+  [ "$rc" -le 1 ] || die "check-citations failed to run (exit $rc)"
+  CIT_HASH="$(sha256_file "$CIT_JSON")"
+  rj_write '$cj[0] as $c | .citation_checks += [{
+      at: $c.generated_at, scope: $scope, invocation: $inv,
+      resolved_against: $c.resolved_against,
+      citations: $c.summary.citations, passed: $c.summary.passed,
+      failed: $c.summary.failed, skipped: $c.summary.skipped,
+      files: ($c.files | map({path, sha256})),
+      citations_json_sha256: $h
+    }]' --slurpfile cj "$CIT_JSON" --arg scope "$scope" --argjson inv "$INVOCATION" --arg h "$CIT_HASH"
+  return "$rc"
+}
+
+# Run check-edges on the boundaries notes and record the result. Returns its
+# exit status. Run it only after a citation check of those notes passed: it
+# reads the findings indexes from citations.json.
+run_edge_check() {
+  local scope="$1" args=(--quiet --dir "$OUT" --out "$EDGES_JSON") rc
+  if [ "$IN_GIT" -eq 1 ]; then
+    args+=(--commit "$(jq -r '.target.commit' "$RUN_JSON")")
+  else
+    args+=(--worktree)
+  fi
+  cit_check
+  set +e
+  "$PLUGIN_ROOT/bin/check-edges" "${args[@]}" .
+  rc=$?
+  set -e
+  [ "$rc" -le 1 ] || die "check-edges failed to run (exit $rc)"
+  EDGES_HASH="$(sha256_file "$EDGES_JSON")"
+  rj_write '$ej[0] as $e | .edge_checks = ((.edge_checks // []) + [{
+      at: $e.generated_at, scope: $scope, invocation: $inv,
+      skipped: $e.skipped, reason: ($e.reason // null),
+      resolved_against: ($e.resolved_against // null),
+      imports_sha256: ($e.imports.sha256 // null),
+      summary: ($e.summary // null),
+      edges_json_sha256: $h
+    }])' --slurpfile ej "$EDGES_JSON" --arg scope "$scope" --argjson inv "$INVOCATION" --arg h "$EDGES_HASH"
+  return "$rc"
+}
+
+EDGE_FAIL_MSG="the boundaries notes contradict the measured imports (listed above; details in $EDGES_JSON). Stopping before the next step.
+  Fix the notes by hand, or re-run the step with: interrogate step boundaries. --check-policy warn records this and continues; --no-verify skips the check."
+
+# A failed citation or edge check: stop (the default), or with
+# --check-policy warn, print it, record it in run.json, and go on.
+gate_failed() {
+  local step="$1" check="$2" msg="$3"
+  if [ "$CHECK_POLICY" = "stop" ]; then
+    die "$msg"
+  fi
+  echo "$SELF: warning (--check-policy warn, continuing): $msg" >&2
+  rj_write '.flagged_checks = ((.flagged_checks // []) + [{at: $now, step: $s, check: $c, invocation: $inv, policy: "warn"}])' \
+    --arg s "$step" --arg c "$check" --argjson inv "$INVOCATION"
+}
+
+# Every notes file present in the run directory, for the check subcommand
+# and the start-of-run check.
+present_notes() {
+  local s n
+  for s in $ALL_STEPS; do
+    n="$OUT/$(note_for "$s")"
+    [ -s "$n" ] && echo "$n"
+  done
+  for n in "$OUT/CLAUDE.proposed.md" "$OUT/ARCHITECTURE.proposed.md"; do
+    [ -s "$n" ] && echo "$n"
+  done
+  return 0
+}
 
 # ---------------------------------------------------------------------------
-# Start-up checks.
+# check: re-run the citation and edge checks against the pinned commit. No
+# adapter, no model, no network. HEAD may have moved: citations resolve from
+# git's object store at target.commit, not from the working tree.
 # ---------------------------------------------------------------------------
-detect_provider
+do_check() {
+  [ -f "$RUN_JSON" ] || DIE_STATUS=2 die "no $RUN_JSON in $TARGET_ABS; nothing to check against. Run an assessment first, or use bin/check-citations directly."
+  jq -e --argjson v "$SCHEMA_VERSION" '.schema_version == $v' "$RUN_JSON" >/dev/null 2>&1 \
+    || DIE_STATUS=2 die "$RUN_JSON is not a schema_version $SCHEMA_VERSION run record"
+  RUN_HASH="$(sha256_file "$RUN_JSON")"
+  INVOCATION=null
+  if [ "$(jq -r '.target.is_git' "$RUN_JSON")" = "true" ]; then IN_GIT=1; else IN_GIT=0; fi
+  [ -f "$CIT_JSON" ] && CIT_HASH="$(sha256_file "$CIT_JSON")"
+  [ -f "$EDGES_JSON" ] && EDGES_HASH="$(sha256_file "$EDGES_JSON")"
+  metrics_check
+
+  local notes=() n crc=0 erc=0 head
+  while IFS= read -r n; do [ -n "$n" ] && notes+=("$n"); done < <(present_notes)
+  [ ${#notes[@]} -gt 0 ] || DIE_STATUS=2 die "no notes in $OUT/ to check"
+  if [ "$IN_GIT" -eq 1 ]; then
+    head="$(git rev-parse -q --verify HEAD 2>/dev/null || echo none)"
+    echo "== checking ${#notes[@]} notes files against commit $(jq -r '.target.commit' "$RUN_JSON" | cut -c1-12) (pinned in run.json; HEAD is now ${head:0:12})"
+  else
+    echo "== checking ${#notes[@]} notes files against the working tree (the target is not a git repository)"
+  fi
+
+  run_citation_check "check command" "${notes[@]}" || crc=1
+  if [ -s "$OUT/$(note_for boundaries)" ]; then
+    if [ "$crc" -eq 0 ]; then
+      echo "== checking edges against the measured imports"
+      run_edge_check "check command" || erc=1
+    else
+      echo "== edges not checked: check-edges reads the findings indexes check-citations validates, and that check failed"
+      erc=1
+    fi
+  fi
+  if [ "$crc" -eq 0 ] && [ "$erc" -eq 0 ]; then
+    echo "check: passed (recorded in $RUN_JSON)"
+    return 0
+  fi
+  echo "check: failed (recorded in $RUN_JSON; details in $CIT_JSON$( [ "$erc" -eq 1 ] && printf ' and %s' "$EDGES_JSON"))"
+  [ "$CHECK_POLICY" = "warn" ] && { echo "check: --check-policy warn, exiting 0"; return 0; }
+  return 1
+}
+
+if [ "$CMD" = "check" ]; then
+  if do_check; then exit 0; else exit 1; fi
+fi
+
+# ---------------------------------------------------------------------------
+# Start-up checks. The adapter detects the provider first, so that
+# --require-provider refuses before any session starts and any code is read.
+# ---------------------------------------------------------------------------
+load_adapter "$ADAPTER" "$PLUGIN_ROOT"
+adapter_detect_provider
+echo "== adapter: $(adapter_name) $(jq -c . <<<"$ADAPTER_CAPS")"
 echo "== provider (detected before the run)"
 print_provider
 
 if [ -n "$REQUIRE_PROVIDER" ]; then
-  if [ "$P_ID" != "$REQUIRE_PROVIDER" ]; then
-    die "--require-provider $REQUIRE_PROVIDER, but the detected provider is $P_ID. Refusing to start: no session was started and no code was read."
-  fi
-  if [ "$P_INCOMPLETE" -eq 1 ]; then
-    die "--require-provider $REQUIRE_PROVIDER, but a settings source the runner cannot read is present (see above). Refusing to start: no session was started and no code was read."
-  fi
+  adapter_require_provider "$REQUIRE_PROVIDER" || die "refusing to start (see above)"
   echo "   matches --require-provider $REQUIRE_PROVIDER"
 fi
 
@@ -569,14 +522,20 @@ if [ "$MODEL_IS_ALIAS" = "true" ]; then
   echo "== note: --model $MODEL is an alias. It resolves to whichever model is current, so a later run may use a different one. Pass a full model ID for repeatable runs; run.json records the model actually used either way."
 fi
 
-CLAUDE_VERSION="unknown"
-if [ "$DRY" -eq 0 ]; then
-  command -v claude >/dev/null || DIE_STATUS=127 die "the claude CLI is not on PATH"
+ADAPTER_VERSION="unknown"
+set +e
+adapter_healthcheck
+hc=$?
+set -e
+if [ "$hc" -ne 0 ]; then
+  if [ "$DRY" -eq 1 ]; then
+    echo "== note: the $ADAPTER healthcheck failed (above); a real run would stop here"
+  else
+    DIE_STATUS="$hc" die "the $ADAPTER adapter is not ready (above). No session was started."
+  fi
 fi
-if command -v claude >/dev/null 2>&1; then
-  CLAUDE_VERSION="$(claude --version 2>/dev/null | head -n1 || true)"
-  CLAUDE_VERSION="${CLAUDE_VERSION:-unknown}"
-fi
+# Kept under its original name so older readers of run.json still find it.
+if [ "$ADAPTER" = "claude_cli" ]; then CLAUDE_VERSION="$ADAPTER_VERSION"; else CLAUDE_VERSION="n/a (adapter $ADAPTER)"; fi
 
 IN_GIT=0
 REPO_ROOT=""
@@ -586,8 +545,13 @@ if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   IN_GIT=1
   REPO_ROOT="$(git rev-parse --show-toplevel)"
   PREFIX="$(git rev-parse --show-prefix)"
-  HEAD_SHA="$(git rev-parse -q --verify HEAD || true)"
+  # The full SHA, resolved once. Every step, measurement, and check uses this
+  # value (as target.commit), never "HEAD".
+  HEAD_SHA="$(git rev-parse -q --verify 'HEAD^{commit}' || true)"
   [ -n "$HEAD_SHA" ] || die "the target is a git repository with no commits; commit something first so the run can be pinned to a revision"
+fi
+if [ "$(jq -r '.runs_in' <<<"$ADAPTER_CAPS")" = "worktree" ] && [ "$IN_GIT" -eq 0 ]; then
+  DIE_STATUS=2 die "the $ADAPTER adapter runs each step in a git worktree at the pinned commit, and $TARGET_ABS is not a git repository"
 fi
 
 # Resume: the notes must all come from one revision.
@@ -726,8 +690,7 @@ fi
 # read-only, dontAsk denies it and the step works with less history.
 BASE_ALLOW="Edit(/$OUT/**)"
 # The runner's own records. A deny rule wins over the allow above.
-BASE_DENY="Edit(/$RUN_JSON),Edit(/$CIT_JSON),Edit(/$EDGES_JSON),Edit(/$OUT/metrics/**)"
-METRICS="$OUT/metrics"
+BASE_DENY="Edit(/$RUN_JSON),Edit(/$CIT_JSON),Edit(/$EDGES_JSON),Edit(/$OUT/metrics/**),Edit(/$OUT/logs/**)"
 
 # ---------------------------------------------------------------------------
 # Initialise or extend run.json.
@@ -754,13 +717,27 @@ ARCH_PRESENT=0
 [ -e ARCHITECTURE.md ] && ARCH_PRESENT=1
 ARCH_GRANT=$((1 - ARCH_PRESENT))
 
+# A run ID names the run directory's record, not a session: resumed
+# invocations keep the ID the record was created with.
+new_run_id() {
+  printf '%s-%s\n' "$(date -u +%Y%m%dT%H%M%SZ)" "$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
+}
+
+# The adapter config's contents can change where code is sent, so its hash
+# is recorded. The path is not, since it may name the user's home directory.
+ADAPTER_INFO="$(jq -c -n --arg n "$(adapter_name)" --arg v "$ADAPTER_VERSION" --argjson caps "$ADAPTER_CAPS" \
+  --arg cfg "$( [ -n "$ADAPTER_CONFIG" ] && sha256_file "$ADAPTER_CONFIG" || true)" \
+  '{name: $n, version: $v, capabilities: $caps, config_sha256: (if $cfg == "" then null else $cfg end)}')"
+
+PINNED_SHA="$HEAD_SHA"
 INVOCATION=0
 if [ "$DRY" -eq 0 ]; then
   mkdir -p "$OUT"
   PLUGIN_INFO="$(plugin_json)"
   invocation="$(jq -c -n \
     --arg at "$(now_utc)" --arg ccv "$CLAUDE_VERSION" --argjson plugin "$PLUGIN_INFO" \
-    --argjson provider "$PROVIDER_JSON" \
+    --argjson provider "$PROVIDER_JSON" --argjson adapter "$ADAPTER_INFO" \
+    --arg policy "$CHECK_POLICY" --argjson no_sub "$NO_SUBAGENTS" --argjson max_workers "$MAX_WORKERS" \
     --arg allow "$BASE_ALLOW" --arg deny "$BASE_DENY" \
     --argjson trust "$TRUST" --argjson dirty "$DIRTY" --argjson allow_dirty "$ALLOW_DIRTY" \
     --argjson no_verify "$NO_VERIFY" --argjson force "$FORCE" --argjson commit "$COMMIT" \
@@ -772,20 +749,25 @@ if [ "$DRY" -eq 0 ]; then
     {
       started_at: $at,
       claude_code_version: $ccv,
+      adapter: $adapter,
       plugin: $plugin,
       provider: $provider,
-      permissions: {
+      permissions: (if $adapter.name == "claude_cli" then {
         mode: "dontAsk",
         setting_sources: (if $trust == 1 then "default (--trust-project)" else "user" end),
         base_allowed_tools: ($allow | split(",")),
         disallowed_tools: ($deny | split(","))
-      },
+      } else {
+        mode: "detached worktree per step; writes outside the notes are detected after the step and fail it",
+        writable: [$run_dir + "/**", "ARCHITECTURE.md (capture, only if absent at the start)"]
+      } end),
       options: {
         steps: ($steps | split(" ") | map(select(length > 0))),
         force: ($force == 1), commit: ($commit == 1), trust_project: ($trust == 1),
         allow_dirty: ($allow_dirty == 1), no_verify: ($no_verify == 1), trust_notes: ($trust_notes == 1),
         model_requested: ($model | nz), model_requested_is_alias: $alias,
-        effort_requested: ($effort | nz), feature: ($feature | nz), run_dir: $run_dir
+        effort_requested: ($effort | nz), feature: ($feature | nz), run_dir: $run_dir,
+        check_policy: $policy, no_subagents: ($no_sub == 1), max_workers: $max_workers
       },
       target_state: {head: ($head | nz), dirty: ($dirty == 1), dirty_paths: $dirty_paths},
       notes_tracked_in_git: $planted,
@@ -796,11 +778,14 @@ if [ "$DRY" -eq 0 ]; then
     jq -n \
       --argjson v "$SCHEMA_VERSION" --arg at "$(now_utc)" --arg path "$TARGET_ABS" \
       --argjson is_git "$IN_GIT" --arg root "$REPO_ROOT" --arg prefix "$PREFIX" --arg commit "$HEAD_SHA" \
-      --argjson dirty "$DIRTY" --argjson allow_dirty "$ALLOW_DIRTY" --argjson inv "$invocation" '
+      --argjson dirty "$DIRTY" --argjson allow_dirty "$ALLOW_DIRTY" --argjson inv "$invocation" \
+      --arg run_id "$(new_run_id)" --arg iv "$(jq -r '.plugin.version' <<<"$invocation")" '
       def nz: if . == "" then null else . end;
       {
         schema_version: $v,
-        about: "Written by bin/interrogate, never by the model. A finding in the notes is not evidence: the cited code at target.commit is, and the finding points to it. This file is unsigned, so it shows accidental changes, not deliberate ones.",
+        run_id: $run_id,
+        interrogate_version: $iv,
+        about: "Written by bin/interrogate, never by the model. A finding in the notes is not evidence: the cited code at target.commit is, and the finding points to it. This file is unsigned: it records the run and catches accidental drift, not deliberate tampering, since anyone who edits a notes file can edit its hash here too.",
         created_at: $at,
         updated_at: $at,
         target: {
@@ -819,36 +804,29 @@ if [ "$DRY" -eq 0 ]; then
     RUN_HASH="$(sha256_file "$RUN_JSON")"
   else
     RUN_HASH="$(sha256_file "$RUN_JSON")"
-    rj_write '.invocations += [$inv]' --argjson inv "$invocation"
+    # Records from before run_id existed get one on their next invocation.
+    rj_write '.invocations += [$inv] | .run_id = (.run_id // $id) | .interrogate_version = (.interrogate_version // $inv.plugin.version)' \
+      --argjson inv "$invocation" --arg id "$(new_run_id)"
   fi
   INVOCATION="$(jq '.invocations | length - 1' "$RUN_JSON")"
+  # The pinned commit: target.commit, resolved when the record was created.
+  PINNED_SHA="$(jq -r '.target.commit // ""' "$RUN_JSON")"
   [ -f "$CIT_JSON" ] && CIT_HASH="$(sha256_file "$CIT_JSON")"
   [ -f "$EDGES_JSON" ] && EDGES_HASH="$(sha256_file "$EDGES_JSON")"
 fi
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/interrogate.XXXXXX")"
-trap 'rm -rf "$WORK"' EXIT
+# The command adapter puts its per-step worktrees under $WORK; prune their
+# registrations if the runner is interrupted mid-step.
+trap 'rm -rf "$WORK"; if [ "$IN_GIT" -eq 1 ]; then git worktree prune >/dev/null 2>&1 || true; fi' EXIT
 
 # Hash every file under the notes directory except the runner's own records.
 snapshot() {
   : > "$1"
   [ -d "$OUT" ] || return 0
-  find "$OUT" -type f ! -path "$RUN_JSON" ! -path "$CIT_JSON" ! -path "$EDGES_JSON" ! -path "$METRICS/*" ! -name '*.tmp.*' -print | LC_ALL=C sort | while IFS= read -r f; do
+  find "$OUT" -type f ! -path "$RUN_JSON" ! -path "$CIT_JSON" ! -path "$EDGES_JSON" ! -path "$METRICS/*" ! -path "$OUT/logs/*" ! -name '*.tmp.*' -print | LC_ALL=C sort | while IFS= read -r f; do
     printf '%s\t%s\n' "$f" "$(sha256_file "$f")"
   done > "$1"
-}
-
-# The metrics must be exactly what bin/measure wrote. A step that changed
-# them could make its own numbers agree with its findings.
-metrics_check() {
-  [ "$IN_GIT" -eq 1 ] || return 0
-  local path want
-  while IFS='	' read -r path want; do
-    [ -n "$path" ] || continue
-    if [ ! -f "$path" ] || [ "$(sha256_file "$path")" != "$want" ]; then
-      die "$path no longer matches what bin/measure wrote. Only the runner may write $METRICS/; stopping."
-    fi
-  done <<<"$(jq -r '(.measurements.outputs // [])[] | "\(.path)\t\(.sha256)"' "$RUN_JSON")"
 }
 
 # Measure the target at the pinned commit, once per run directory. On resume
@@ -870,86 +848,12 @@ run_measurements() {
   outputs="$(for f in "$METRICS"/*.tsv "$METRICS/summary.json"; do printf '%s\t%s\n' "$f" "$(sha256_file "$f")"; done \
     | jq -R -s -c 'split("\n") | map(select(length > 0) | split("\t") | {path: .[0], sha256: .[1]})')"
   rj_write '$s[0] as $m | .measurements = {
-      at: $now, commit: $c, generated_by: "bin/measure", dir: $d, outputs: $o,
+      at: $now, commit: $c, generated_by: "bin/measure", measure_sha256: $ms, dir: $d, outputs: $o,
       window: $m.window, history: $m.history, rows: $m.rows,
       code_languages_not_measured: ($m.languages | to_entries
         | map(select((.value.imports_measured | not) and ([.key] | inside(["docs", "config"]) | not)))
         | map({language: .key, files: .value.files}))
-    }' --arg c "$commit" --arg d "$METRICS" --argjson o "$outputs" --slurpfile s "$METRICS/summary.json"
-}
-
-# Run check-citations and record the result. Returns its exit status.
-run_citation_check() {
-  local scope="$1"; shift
-  local args=(--quiet --dir "$OUT" --out "$CIT_JSON") rc
-  if [ "$IN_GIT" -eq 1 ]; then
-    args+=(--commit "$(jq -r '.target.commit' "$RUN_JSON")")
-  else
-    args+=(--worktree)
-  fi
-  if jq -e '.architecture_md.written_by_run == true' "$RUN_JSON" >/dev/null; then
-    args+=(--include ARCHITECTURE.md)
-  fi
-  cit_check
-  set +e
-  "$PLUGIN_ROOT/bin/check-citations" "${args[@]}" . "$@"
-  rc=$?
-  set -e
-  [ "$rc" -le 1 ] || die "check-citations failed to run (exit $rc)"
-  CIT_HASH="$(sha256_file "$CIT_JSON")"
-  rj_write '$cj[0] as $c | .citation_checks += [{
-      at: $c.generated_at, scope: $scope, invocation: $inv,
-      resolved_against: $c.resolved_against,
-      citations: $c.summary.citations, passed: $c.summary.passed,
-      failed: $c.summary.failed, skipped: $c.summary.skipped,
-      files: ($c.files | map({path, sha256})),
-      citations_json_sha256: $h
-    }]' --slurpfile cj "$CIT_JSON" --arg scope "$scope" --argjson inv "$INVOCATION" --arg h "$CIT_HASH"
-  return "$rc"
-}
-
-# Run check-edges on the boundaries notes and record the result. Returns its
-# exit status. Run it only after a citation check of those notes passed: it
-# reads the findings indexes from citations.json.
-run_edge_check() {
-  local scope="$1" args=(--quiet --dir "$OUT" --out "$EDGES_JSON") rc
-  if [ "$IN_GIT" -eq 1 ]; then
-    args+=(--commit "$(jq -r '.target.commit' "$RUN_JSON")")
-  else
-    args+=(--worktree)
-  fi
-  cit_check
-  set +e
-  "$PLUGIN_ROOT/bin/check-edges" "${args[@]}" .
-  rc=$?
-  set -e
-  [ "$rc" -le 1 ] || die "check-edges failed to run (exit $rc)"
-  EDGES_HASH="$(sha256_file "$EDGES_JSON")"
-  rj_write '$ej[0] as $e | .edge_checks = ((.edge_checks // []) + [{
-      at: $e.generated_at, scope: $scope, invocation: $inv,
-      skipped: $e.skipped, reason: ($e.reason // null),
-      resolved_against: ($e.resolved_against // null),
-      imports_sha256: ($e.imports.sha256 // null),
-      summary: ($e.summary // null),
-      edges_json_sha256: $h
-    }])' --slurpfile ej "$EDGES_JSON" --arg scope "$scope" --argjson inv "$INVOCATION" --arg h "$EDGES_HASH"
-  return "$rc"
-}
-
-EDGE_FAIL_MSG="the boundaries notes contradict the measured imports (listed above; details in $EDGES_JSON). Stopping before the next step.
-  Fix the notes by hand, or re-run the step with --steps boundaries --force. --no-verify skips this check."
-
-# Compare the provider the run reported with the static detection.
-# modelUsage[].provider is not a documented field; it was observed in Claude
-# Code 2.1.332 as "firstParty" for the Anthropic API.
-provider_mismatch() {
-  local reported="$1"
-  [ "$reported" != "[]" ] || return 1
-  case "$P_ID" in
-    anthropic) jq -e 'any(. != "firstParty")' <<<"$reported" >/dev/null ;;
-    bedrock|google-cloud|foundry) jq -e 'any(. == "firstParty")' <<<"$reported" >/dev/null ;;
-    *) return 1 ;;
-  esac
+    }' --arg c "$commit" --arg d "$METRICS" --argjson o "$outputs" --arg ms "$(sha256_file "$PLUGIN_ROOT/bin/measure")" --slurpfile s "$METRICS/summary.json"
 }
 
 # Record a notes file that resume is treating as a finished step. If it
@@ -971,8 +875,242 @@ adopt_note() {
     --argjson pl "$PLANTED_JSON"
 }
 
+# The notes every session gets, appended to its system prompt (claude_cli)
+# or put before the step instructions (command). They say how the run is set
+# up and where earlier notes are; they don't change what a step assesses.
+#  - dontAsk denies compound shell commands (loops, variables, $(...)), and
+#    in early runs a single denial led the model to stop using Bash for the
+#    whole step. Say up front what works.
+#  - The exact form for citing a measurement, which check-citations checks.
+#  - With --run-dir, where this run's notes are: the skills say .interrogate/.
+#  - Which notes earlier sessions wrote, and that they are leads to confirm
+#    against the code, not facts. They are the only state that crosses steps.
+session_notes() {
+  local step="$1" s="" prior="" n
+  if [ "$ADAPTER" = "claude_cli" ]; then
+    s="This is an unattended assessment run. Shell commands run without approval only when each Bash call is one simple read-only command, or a pipeline of them, such as git log, git show, ls, or grep. Loops, variable assignments, command substitution, and chained commands are denied, so run one simple command per call. Reading files with the Read tool always works."
+  else
+    s="This is an unattended assessment run. Read files and run read-only commands only. Write only the files the instructions ask for under $OUT/: any other write fails the step and is discarded."
+  fi
+  s="$s Every code citation is the file's full path from the current working directory, then the line, such as app/store.py:3, never the bare file name: each citation is checked, and store.py:3 does not resolve."
+  s="$s Measurements of the assessed commit are in $OUT/metrics/. Cite a row of one as $OUT/metrics/<file>:<line>, for example $OUT/metrics/churn.tsv:12, where line 1 is the header."
+  if [ "$OUT" != ".interrogate" ]; then
+    s="$s For this run, the notes directory is $OUT/ (relative to the current working directory). Wherever the instructions say .interrogate/, read and write $OUT/ instead. Don't read or write notes anywhere else under .interrogate/."
+  fi
+  if [ "$IN_GIT" -eq 1 ]; then
+    s="$s The assessment is pinned to commit $PINNED_SHA, and citations are checked against that commit."
+  fi
+  for n in $(present_notes); do
+    [ "$n" = "$OUT/$(note_for "$step")" ] && continue
+    prior="$prior ${n#"$OUT"/}"
+  done
+  if [ -n "$prior" ]; then
+    prior="$(printf '%s' "${prior# }" | sed 's/ /, /g')"
+    s="$s Notes from earlier steps of this assessment are in $OUT/ ($prior). Separate sessions wrote them, and they can be wrong: treat them as leads, and confirm anything you rely on against the code before repeating it."
+  fi
+  printf '%s' "$s"
+}
+
+# Changes in the target outside the notes directory, as git status lines.
+# Used before and after every session, whatever the adapter, to catch writes
+# the adapter's own sandbox missed. A further edit to a file that was already
+# modified (with --allow-dirty) doesn't change its status line, so it isn't
+# seen.
+tree_status() {
+  [ "$IN_GIT" -eq 1 ] || return 0
+  local excl=(":(top,exclude)${PREFIX}.interrogate" ":(top,exclude)${PREFIX}$OUT")
+  [ "$1" = "capture" ] && [ "$ARCH_GRANT" -eq 1 ] && excl+=(":(top,exclude)${PREFIX}ARCHITECTURE.md")
+  git -C "$REPO_ROOT" status --porcelain=v1 --untracked-files=all -- "${excl[@]}" 2>/dev/null | LC_ALL=C sort
+}
+
+# run_session STEP PART PROMPT_FILE SLASH SYS ALLOW DENY REQUIRED_FILE EXTRA_JSON
+# Run one fresh session through the adapter and record it as a step entry.
+# PART is "" for a step's main session, or e.g. "worker 1/3". SLASH is the
+# plugin command for adapters that load skills ("" to send PROMPT_FILE).
+# REQUIRED_FILE must be non-empty afterwards. EXTRA_JSON is merged into the
+# entry. Dies when the session fails; the entry is recorded first.
+run_session() {
+  local step="$1" part="$2" pf="$3" slash="$4" sys="$5" allow="$6" deny="$7" required="$8" extra="$9"
+  local tag="$step${part:+ ($part)}" safe req res arch_ok=false log status rc
+  safe="$(printf '%s' "$step-$part" | tr -c 'A-Za-z0-9-' '_')"
+  req="$WORK/request.$safe.json"
+  res="$WORK/result.$safe.json"
+  log="$WORK/session.$safe.log"
+  [ "$step" = "capture" ] && [ "$ARCH_GRANT" -eq 1 ] && arch_ok=true
+
+  jq -n --arg step "$step" --arg part "$part" --arg commit "$PINNED_SHA" --arg target "$TARGET_ABS" \
+    --arg root "$REPO_ROOT" --arg prefix "$PREFIX" --arg notes "$OUT" --arg slash "$slash" --arg pf "$pf" \
+    --arg sys "$sys" --arg allow "$allow" --arg deny "$deny" --arg model "$MODEL" --arg effort "$EFFORT" \
+    --argjson trust "$TRUST" --arg log "$log" --arg plugin "$PLUGIN_ROOT" --arg work "$WORK" \
+    --argjson arch_ok "$arch_ok" '
+    def nz: if . == "" then null else . end;
+    {step: $step, part: ($part | nz), commit: ($commit | nz), target_dir: $target,
+     repo_root: ($root | nz), repo_prefix: $prefix, notes_dir: $notes,
+     slash_command: ($slash | nz), prompt_file: $pf, system_prompt: $sys,
+     allow: ($allow | split(",") | map(select(length > 0))), deny: ($deny | split(",") | map(select(length > 0))),
+     model: ($model | nz), effort: ($effort | nz), trust_project: ($trust == 1),
+     architecture_md_writable: $arch_ok, plugin_root: $plugin, work_dir: $work, log_file: $log}' > "$req"
+
+  echo "== $tag"
+  if [ "$DRY" -eq 1 ]; then
+    adapter_dry_run "$req"
+    return 0
+  fi
+
+  rj_check
+  cit_check
+  metrics_check
+  snapshot "$WORK/before"
+  tree_status "$step" > "$WORK/tree.before"
+  touch "$WORK/marker"
+  local arch_before="" arch_after=""
+  [ -f ARCHITECTURE.md ] && arch_before="$(sha256_file ARCHITECTURE.md)"
+
+  set +e
+  adapter_run_step "$req" "$res"
+  rc=$?
+  set -e
+  [ "$rc" -eq 0 ] && [ -s "$res" ] && jq -e 'type == "object"' "$res" >/dev/null 2>&1 \
+    || die "the $ADAPTER adapter could not run step '$tag' (exit $rc); nothing after it was run"
+
+  echo
+  jq -r '.result_text // "(no result text)"' "$res" | tail -n 40
+  echo
+
+  # The model must not have touched the runner's records or the metrics.
+  rj_check
+  cit_check
+  metrics_check
+
+  # Files the session wrote: new, changed, or rewritten (newer than the marker).
+  local outputs outside kept_log="null"
+  snapshot "$WORK/after"
+  outputs="$(
+    { find "$OUT" -type f -newer "$WORK/marker" ! -path "$RUN_JSON" ! -path "$CIT_JSON" ! -path "$EDGES_JSON" ! -path "$METRICS/*" ! -path "$OUT/logs/*" ! -name '*.tmp.*' -print 2>/dev/null
+      awk -F'\t' 'NR == FNR { b[$1] = $2; next } b[$1] != $2 { print $1 }' "$WORK/before" "$WORK/after"
+    } | LC_ALL=C sort -u | while IFS= read -r f; do
+      [ -f "$f" ] && printf '%s\t%s\n' "$f" "$(sha256_file "$f")"
+    done | jq -R -s -c 'split("\n") | map(select(length > 0) | split("\t") | {path: .[0], sha256: .[1]})'
+  )"
+  [ -f ARCHITECTURE.md ] && arch_after="$(sha256_file ARCHITECTURE.md)"
+  tree_status "$step" > "$WORK/tree.after"
+  outside="$(jq -c --slurpfile r "$res" --arg new "$(LC_ALL=C comm -13 "$WORK/tree.before" "$WORK/tree.after" | cut -c4-)" \
+    -n '($r[0].writes_outside_notes // []) + ($new | split("\n") | map(select(length > 0))) | unique')"
+
+  if [ "$KEEP_LOGS" -eq 1 ] && [ -f "$log" ]; then
+    mkdir -p "$OUT/logs"
+    cp "$log" "$OUT/logs/$safe.log"
+    kept_log="$(jq -c -n --arg p "$OUT/logs/$safe.log" --arg h "$(sha256_file "$OUT/logs/$safe.log")" '{path: $p, sha256: $h}')"
+  fi
+
+  status="completed"
+  if [ "$(jq -r '.exit_status' "$res")" != "0" ] || [ "$(jq -r '.is_error' "$res")" = "true" ]; then
+    status="failed"
+  elif [ "$outside" != "[]" ]; then
+    status="failed: wrote outside the notes"
+  elif [ -n "$required" ] && [ ! -s "$required" ]; then
+    status="failed: notes not written"
+  fi
+
+  local entry
+  entry="$(jq -c -n --slurpfile r "$res" \
+    --arg step "$step" --arg part "$part" --argjson inv "$INVOCATION" --arg status "$status" \
+    --arg skill "$(sha256_file "$PLUGIN_ROOT/skills/$step/SKILL.md")" \
+    --arg psha "$(sha256_file "$pf")" --arg ssha "$(printf '%s' "$sys" > "$WORK/sys.txt" && sha256_file "$WORK/sys.txt")" \
+    --arg slash "$slash" --arg allow "$allow" --arg deny "$deny" --argjson outputs "$outputs" \
+    --arg arch "$arch_after" --arg effort "$EFFORT" --arg sys "$sys" --argjson outside "$outside" \
+    --argjson log "$kept_log" --argjson extra "$extra" --arg adapter "$ADAPTER" '
+    def nz: if . == "" then null else . end;
+    ($r[0] | del(.result_text, .log_file, .writes_outside_notes, .adapter, .started_at, .ended_at)) as $res
+    | {
+      step: $step, part: ($part | nz), invocation: $inv, status: $status,
+      adapter: $adapter,
+      started_at: $r[0].started_at, ended_at: $r[0].ended_at
+    } + $res + {
+      effort_requested: ($effort | nz),
+      skill_sha256: $skill,
+      # The step instructions as rendered from SKILL.md. claude_cli sends the
+      # plugin command and Claude Code expands the same file; other adapters
+      # send this text.
+      prompt: {sent_as: (if $slash != "" then "plugin command " + $slash else "rendered text" end),
+               sha256: $psha, system_prompt_sha256: ($ssha | nz)},
+      appended_system_prompt: $sys,
+      allowed_tools: ($allow | split(",") | map(select(length > 0))),
+      disallowed_tools: ($deny | split(",") | map(select(length > 0))),
+      writes_outside_notes: $outside,
+      log: $log,
+      outputs: $outputs,
+      architecture_md_sha256: ($arch | nz),
+      citations: null
+    } + $extra')"
+  rj_write '.steps += [$e]' --argjson e "$entry"
+  if [ -n "$arch_after" ] && [ "$arch_after" != "$arch_before" ] && [ "$ARCH_PRESENT" -eq 0 ]; then
+    rj_write '.architecture_md = {sha256: $h, written_by_run: true, step: $s}' --arg h "$arch_after" --arg s "$step"
+  fi
+
+  if [ "$(jq -r '.provider_mismatch' "$res")" = "true" ]; then
+    die "step '$tag' reported provider $(jq -r '.provider_reported | join(",")' "$res"), but detection before the run said $P_ID. Recorded in run.json; stopping."
+  fi
+  case "$status" in
+    completed) ;;
+    failed) die "the $ADAPTER session failed during step '$tag' (exit $(jq -r '.exit_status' "$res")); nothing after it was run" ;;
+    "failed: wrote outside the notes")
+      die "step '$tag' changed files outside $OUT/: $(jq -r 'join(", ")' <<<"$outside"). Recorded in run.json; stopping. Inspect and revert them before continuing." ;;
+    *) die "step '$tag' finished without writing $required" ;;
+  esac
+}
+
+# Modules for the boundaries sweep when subagents aren't used: top-level
+# directories of the measured code, descending while there is only one (so
+# src/app/{api,db} gives api and db, not src). Prints one per line.
+boundaries_modules() {
+  local list d=1 mods
+  if [ -f "$METRICS/files.tsv" ]; then
+    list="$(awk -F'\t' 'NR > 1 && $2 != "docs" && $2 != "config" && $2 != "other" { print $1 }' "$METRICS/files.tsv")"
+  elif [ "$IN_GIT" -eq 1 ]; then
+    list="$(git ls-tree -r --name-only "$PINNED_SHA" -- . 2>/dev/null)"
+  else
+    list=""
+  fi
+  list="$(printf '%s\n' "$list" | grep -v -e '^\.' -e '/\.' || true)"
+  while [ "$d" -le 4 ]; do
+    mods="$(printf '%s\n' "$list" | awk -F/ -v d="$d" 'NF > d { p = $1; for (i = 2; i <= d; i++) p = p "/" $i; print p }' | LC_ALL=C sort -u)"
+    [ "$(printf '%s' "$mods" | grep -c .)" -eq 1 ] || break
+    d=$((d + 1))
+  done
+  [ -n "$mods" ] || mods="."
+  printf '%s\n' "$mods"
+}
+
+# The boundaries sweep as separate sessions: up to MAX_WORKERS, each given a
+# share of the modules, run one after another. Sets PART_FILES.
+run_boundaries_workers() {
+  local allow="$1" deny="$2" mods n g i j group out text pf sys parts="$OUT/boundaries.parts"
+  mods="$(boundaries_modules)"
+  n="$(printf '%s\n' "$mods" | grep -c .)"
+  g="$n"; [ "$g" -le "$MAX_WORKERS" ] || g="$MAX_WORKERS"
+  echo "== boundaries: subagents not used ($( [ "$NO_SUBAGENTS" -eq 1 ] && echo "--no-subagents" || echo "the $ADAPTER adapter doesn't support them")); $n modules in $g separate sessions"
+  [ "$DRY" -eq 1 ] || rm -rf "$parts"
+  PART_FILES=""
+  i=1
+  while [ "$i" -le "$g" ]; do
+    group="$(printf '%s\n' "$mods" | awk -v g="$g" -v i="$i" 'NF && (NR - 1) % g == i - 1')"
+    out="$parts/$(printf '%02d' "$i").md"
+    text="$(cat "$PLUGIN_ROOT/prompts/boundaries-worker.md")"
+    pf="$WORK/prompt.boundaries-worker-$i.md"
+    fill_template "$text" MODULES "$(printf '%s\n' "$group" | sed 's/.*/`&`/' | paste -sd, - | sed 's/,/, /g')" \
+      OUTPUT "$out" NOTES "$OUT" > "$pf"
+    sys="$(session_notes boundaries)"
+    run_session boundaries "worker $i/$g" "$pf" "" "$sys" "$allow" "$deny" "$out" \
+      "$(printf '%s\n' "$group" | jq -R -s -c '{modules: split("\n") | map(select(length > 0)), prompt_template: "prompts/boundaries-worker.md"}')"
+    PART_FILES="$PART_FILES $out"
+    i=$((i + 1))
+  done
+  PART_FILES="${PART_FILES# }"
+}
+
 run_step() {
-  step="$1"
+  local step="$1" note slash allow deny sys pf extra='{}'
   note="$OUT/$(note_for "$step")"
 
   if [ "$FORCE" -eq 0 ] && [ -s "$note" ]; then
@@ -981,10 +1119,15 @@ run_step() {
     return 0
   fi
 
-  prompt="/interrogate:$step"
+  slash="/interrogate:$step"
+  local args=""
   if [ "$step" = "trace" ] && [ -n "$FEATURE" ]; then
-    prompt="$prompt $FEATURE"
+    slash="$slash $FEATURE"; args="$FEATURE"
   fi
+  # Adapters that can't load plugin skills get the same text, rendered.
+  [ "$ADAPTER" = "claude_cli" ] || slash=""
+  pf="$WORK/prompt.$step.md"
+  render_skill "$PLUGIN_ROOT/skills/$step/SKILL.md" "$args" > "$pf"
 
   allow="$BASE_ALLOW"
   deny="$BASE_DENY"
@@ -995,149 +1138,24 @@ run_step() {
       deny="$deny,Edit(/ARCHITECTURE.md)"
     fi
   fi
+  sys="$(session_notes "$step")"
 
-  set -- claude -p "$prompt" --plugin-dir "$PLUGIN_ROOT" --permission-mode dontAsk \
-    --allowedTools "$allow" --disallowedTools "$deny" --output-format stream-json --verbose
-  if [ "$TRUST" -eq 0 ]; then set -- "$@" --setting-sources user; fi
-  if [ -n "$MODEL" ]; then set -- "$@" --model "$MODEL"; fi
-  if [ -n "$EFFORT" ]; then set -- "$@" --effort "$EFFORT"; fi
-  # Notes for the unattended session. These say how the run is set up; they
-  # don't change what the step assesses.
-  #  - dontAsk denies compound shell commands (loops, variables, $(...)),
-  #    and in early runs a single denial led the model to stop using Bash
-  #    for the whole step. Say up front what works.
-  #  - The exact form for citing a measurement, which check-citations checks.
-  #  - With --run-dir, where this run's notes are: the skills say .interrogate/.
-  sys="This is an unattended assessment run. Shell commands run without approval only when each Bash call is one simple read-only command, or a pipeline of them, such as git log, git show, ls, or grep. Loops, variable assignments, command substitution, and chained commands are denied, so run one simple command per call. Reading files with the Read tool always works."
-  sys="$sys Every code citation is the file's full path from the current working directory, then the line, such as app/store.py:3, never the bare file name: each citation is checked, and store.py:3 does not resolve."
-  sys="$sys Measurements of the assessed commit are in $OUT/metrics/. Cite a row of one as $OUT/metrics/<file>:<line>, for example $OUT/metrics/churn.tsv:12, where line 1 is the header."
-  if [ "$OUT" != ".interrogate" ]; then
-    sys="$sys For this run, the notes directory is $OUT/ (relative to the current working directory). Wherever the instructions say .interrogate/, read and write $OUT/ instead. Don't read or write notes anywhere else under .interrogate/."
-  fi
-  set -- "$@" --append-system-prompt "$sys"
-
-  echo "== $step"
-  if [ "$DRY" -eq 1 ]; then
-    printf '+'; printf ' %q' "$@"; printf '\n'
-    return 0
+  # Boundaries fans out to subagents. Without them, run the fan-out as
+  # separate sessions first, then tell the combining session to use their
+  # reports and deny it the subagent tools.
+  if [ "$step" = "boundaries" ] && { [ "$NO_SUBAGENTS" -eq 1 ] || [ "$(jq -r '.parallel_subagents' <<<"$ADAPTER_CAPS")" != "true" ]; }; then
+    deny="$deny,Agent,Task"
+    run_boundaries_workers "$allow" "$deny"
+    sys="$sys $(fill_template "$(cat "$PLUGIN_ROOT/prompts/boundaries-combine.md")" PARTS "$OUT/boundaries.parts" \
+      PART_FILES "$(printf '%s' "$PART_FILES" | sed 's/ /, /g')")"
+    extra='{"fan_out": "separate sessions", "prompt_template": "prompts/boundaries-combine.md"}'
+  elif [ "$step" = "boundaries" ]; then
+    # Whether the session actually used them is subagents_spawned.
+    extra='{"fan_out": "subagents available to the session"}'
   fi
 
-  rj_check
-  cit_check
-  metrics_check
-  snapshot "$WORK/before"
-  touch "$WORK/marker"
-  arch_before=""
-  [ -f ARCHITECTURE.md ] && arch_before="$(sha256_file ARCHITECTURE.md)"
-  started="$(now_utc)"
-
-  # stream-json: the system/init event names the model the session actually
-  # ran on; the final result event carries the session ID, cost, per-model
-  # usage, and the result text. Tool calls are echoed as progress.
-  set +e
-  "$@" </dev/null | tee "$WORK/$step.jsonl" | jq -rR --unbuffered --arg root "$TARGET_ABS/" '
-    fromjson? | select(.type == "assistant") | .message.content[]? | select(.type == "tool_use")
-    | (.input.file_path // .input.path // .input.pattern // .input.command // .input.description // "" | tostring) as $a
-    | "   . \(.name) \(if ($a | startswith($root)) then $a[($root | length):] else $a end | if . == "" then "." else . end | .[0:110])"'
-  rcs=("${PIPESTATUS[@]}")
-  set -e
-  rc="${rcs[0]}"
-  ended="$(now_utc)"
-
-  # Select inside jq, not with head: subagents emit their own init events,
-  # and head closing the pipe early would fail the step under pipefail.
-  # The session's own init event is the first one.
-  init="$(jq -cRn '[inputs | fromjson? | select(.type == "system" and .subtype == "init")] | first // empty' "$WORK/$step.jsonl")"
-  result="$(jq -cRn '[inputs | fromjson? | select(.type == "result")] | last // empty' "$WORK/$step.jsonl")"
-  [ -n "$init" ] || init='{}'
-  [ -n "$result" ] || result='{}'
-
-  echo
-  jq -r '.result // "(no result text)"' <<<"$result"
-  echo
-
-  # The model must not have touched the runner's records or the metrics.
-  rj_check
-  cit_check
-  metrics_check
-
-  # Files the step wrote: new, changed, or rewritten (newer than the marker).
-  snapshot "$WORK/after"
-  outputs="$(
-    { find "$OUT" -type f -newer "$WORK/marker" ! -path "$RUN_JSON" ! -path "$CIT_JSON" ! -path "$EDGES_JSON" ! -path "$METRICS/*" ! -name '*.tmp.*' -print 2>/dev/null
-      awk -F'\t' 'NR == FNR { b[$1] = $2; next } b[$1] != $2 { print $1 }' "$WORK/before" "$WORK/after"
-    } | LC_ALL=C sort -u | while IFS= read -r f; do
-      [ -f "$f" ] && printf '%s\t%s\n' "$f" "$(sha256_file "$f")"
-    done | jq -R -s -c 'split("\n") | map(select(length > 0) | split("\t") | {path: .[0], sha256: .[1]})'
-  )"
-  arch_after=""
-  [ -f ARCHITECTURE.md ] && arch_after="$(sha256_file ARCHITECTURE.md)"
-
-  reported="$(jq -c '[(.modelUsage // {})[] | .provider // empty] | unique' <<<"$result")"
-  mismatch=false
-  if provider_mismatch "$reported"; then mismatch=true; fi
-
-  status="completed"
-  if [ "$rc" -ne 0 ] || [ "$(jq -r '.is_error' <<<"$result")" = "true" ]; then
-    status="failed"
-  elif [ ! -s "$note" ]; then
-    status="failed: notes not written"
-  fi
-
-  entry="$(jq -c -n \
-    --arg step "$step" --argjson inv "$INVOCATION" --arg status "$status" \
-    --arg started "$started" --arg ended "$ended" --argjson rc "$rc" \
-    --argjson init "$init" --argjson result "$result" --arg model_req "$MODEL" \
-    --arg skill "$(sha256_file "$PLUGIN_ROOT/skills/$step/SKILL.md")" \
-    --arg allow "$allow" --arg deny "$deny" --argjson outputs "$outputs" \
-    --arg arch "$arch_after" --argjson reported "$reported" --argjson mismatch "$mismatch" \
-    --arg effort "$EFFORT" --arg sys "$sys" '
-    def nz: if . == "" then null else . end;
-    # jq'"'"'s // treats false as missing, so booleans are read with has().
-    def field($o; $k; $d): if ($o | has($k)) then $o[$k] else $d end;
-    {
-      step: $step, invocation: $inv, status: $status,
-      started_at: $started, ended_at: $ended, exit_status: $rc,
-      is_error: field($result; "is_error"; "unknown"),
-      session_id: ($result.session_id // $init.session_id // "unknown"),
-      cost_usd: ($result.total_cost_usd // "unknown"),
-      model_requested: ($model_req | nz),
-      model: ($init.model // "unknown"),
-      effort_requested: ($effort | nz),
-      subagents_spawned: ($result.subagent_stats.spawned // "unknown"),
-      # Another model in modelUsage with no subagents may mean a fallback
-      # model answered. Small background calls can also cause this, hence
-      # "suspected".
-      other_models: ((($result.modelUsage // {}) | keys) - [$init.model // ""]),
-      model_fallback_suspected: (((($result.modelUsage // {}) | keys) - [$init.model // ""] | length) > 0
-                                 and (($result.subagent_stats.spawned // 0) == 0)),
-      models_used: (($result.modelUsage // {}) | with_entries(.value |= {cost_usd: .costUSD, provider: (.provider // "unknown")})),
-      provider_reported: $reported,
-      provider_mismatch: $mismatch,
-      served_by_anthropic: field($init; "served_by_anthropic"; "unknown"),
-      permission_denials: (($result.permission_denials // []) | map({tool: .tool_name, command: (.tool_input.command // .tool_input.file_path // null | if type == "string" then .[0:300] else . end)})),
-      skill_sha256: $skill,
-      allowed_tools: ($allow | split(",")),
-      appended_system_prompt: $sys,
-      disallowed_tools: ($deny | split(",")),
-      outputs: $outputs,
-      architecture_md_sha256: ($arch | nz),
-      citations: null
-    }')"
-  rj_write '.steps += [$e]' --argjson e "$entry"
-  if [ -n "$arch_after" ] && [ "$arch_after" != "$arch_before" ] && [ "$ARCH_PRESENT" -eq 0 ]; then
-    rj_write '.architecture_md = {sha256: $h, written_by_run: true, step: $s}' --arg h "$arch_after" --arg s "$step"
-  fi
-
-  if [ "$mismatch" = "true" ]; then
-    die "step '$step' reported provider $(jq -r 'join(",")' <<<"$reported"), but detection before the run said $P_ID. Recorded in run.json; stopping."
-  fi
-  if [ "$status" = "failed" ]; then
-    die "claude failed during step '$step' (exit $rc); nothing after it was run"
-  fi
-  if [ "$status" != "completed" ]; then
-    die "step '$step' finished without writing $note"
-  fi
+  run_session "$step" "" "$pf" "$slash" "$sys" "$allow" "$deny" "$note" "$extra"
+  [ "$DRY" -eq 0 ] || return 0
 
   if [ "$NO_VERIFY" -eq 1 ]; then
     rj_write '.steps[(.steps | length) - 1].citations = {skipped: true, reason: "--no-verify"}'
@@ -1145,23 +1163,28 @@ run_step() {
       rj_write '.steps[(.steps | length) - 1].edges = {skipped: true, reason: "--no-verify"}'
     fi
   else
-    echo "== $step: checking citations"
+    local crc erc
+    echo "== $step: checking citations against ${PINNED_SHA:0:12}"
     if run_citation_check "after $step"; then crc=0; else crc=1; fi
     rj_write '.steps[(.steps | length) - 1].citations = (.citation_checks[-1] | {citations, passed, failed, skipped, citations_json_sha256})'
     if [ "$crc" -ne 0 ]; then
-      die "the notes have citations that don't resolve or a findings index that isn't valid (listed above; details in $CIT_JSON). Stopping before the next step.
-  Fix the notes by hand, or re-run the step with --steps $step --force. --no-verify skips this check."
+      gate_failed "$step" citations "the notes have citations that don't resolve or a findings index that isn't valid (listed above; details in $CIT_JSON). Stopping before the next step.
+  Fix the notes by hand, or re-run the step with: interrogate step $step. --check-policy warn records this and continues; --no-verify skips the check."
     fi
     if [ "$step" = "boundaries" ]; then
-      echo "== $step: checking edges against the measured imports"
-      if run_edge_check "after $step"; then erc=0; else erc=1; fi
-      rj_write '.steps[(.steps | length) - 1].edges = (.edge_checks[-1] | {skipped, summary, edges_json_sha256})'
-      [ "$erc" -eq 0 ] || die "$EDGE_FAIL_MSG"
+      if [ "$crc" -eq 0 ]; then
+        echo "== $step: checking edges against the measured imports"
+        if run_edge_check "after $step"; then erc=0; else erc=1; fi
+        rj_write '.steps[(.steps | length) - 1].edges = (.edge_checks[-1] | {skipped, summary, edges_json_sha256})'
+        [ "$erc" -eq 0 ] || gate_failed "$step" edges "$EDGE_FAIL_MSG"
+      else
+        rj_write '.steps[(.steps | length) - 1].edges = {skipped: true, reason: "citation check failed; check-edges needs a valid findings index"}'
+      fi
     fi
   fi
 
   if [ "$COMMIT" -eq 1 ]; then
-    git add -- "$OUT"
+    git add -- "$OUT" ":(exclude)$OUT/logs"
     if [ -f ARCHITECTURE.md ]; then git add -- ARCHITECTURE.md; fi
     if ! git diff --cached --quiet; then
       git commit -q -m "interrogate: $step"
@@ -1193,12 +1216,12 @@ if [ "$DRY" -eq 0 ] && [ "$NO_VERIFY" -eq 0 ]; then
   fi
   if [ ${#keep[@]} -gt 0 ]; then
     echo "== checking citations in the notes already present"
-    run_citation_check "existing notes at start" "${keep[@]}" \
-      || die "existing notes have citations that don't resolve or an invalid findings index (listed above). Fix them, re-run those steps with --force, or pass --no-verify."
+    if run_citation_check "existing notes at start" "${keep[@]}"; then crc=0; else crc=1; fi
+    [ "$crc" -eq 0 ] || gate_failed "(existing notes)" citations "existing notes have citations that don't resolve or an invalid findings index (listed above). Fix them, re-run those steps with --force, or pass --no-verify."
     for n in "${keep[@]}"; do
-      if [ "$n" = "$OUT/$(note_for boundaries)" ]; then
+      if [ "$n" = "$OUT/$(note_for boundaries)" ] && [ "$crc" -eq 0 ]; then
         echo "== checking edges in the boundaries notes already present"
-        run_edge_check "existing notes at start" || die "$EDGE_FAIL_MSG"
+        run_edge_check "existing notes at start" || gate_failed "(existing notes)" edges "$EDGE_FAIL_MSG"
       fi
     done
   fi
