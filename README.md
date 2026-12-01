@@ -1,8 +1,10 @@
 # interrogate
 
-A Claude Code plugin for assessing the architecture of a codebase you haven't seen before.
+An architecture assessment for a codebase you haven't seen before: seven steps, each in a fresh model session. Every finding has to cite `path:line`, and the steps separate what the code enforces from what it only claims.
 
-It runs seven steps, each in a fresh context window. Every finding has to cite `path:line`, and the steps separate what the code enforces from what it only claims.
+The model writes the findings. Everything around it runs with no model: a runner that pins the assessment to one commit, measures that commit (files, churn, co-change, imports, fan-in), checks that every citation resolves at that commit and that the module boundaries agree with the measured imports, and records what was assessed, by which agent and model, in `run.json`.
+
+It runs on Claude Code today, either as a plugin you drive step by step or unattended through `bin/interrogate`. Other agent CLIs can be plugged in through an adapter. That path is new, and so far it has only been run against a test stand-in, not a real agent (see [Other agents](#other-agents)).
 
 > **Status: 0.1.0, not yet run end to end.** The plugin and marketplace manifests pass `claude plugin validate`. `tests/run.sh` covers the runner, both adapters, and the checks against small temporary git fixtures with a fake agent standing in for the model. Orient, patterns, boundaries, trace, and hotspots have been run against a model on small fixtures; critique and capture haven't yet. `check-edges` and the adapter layer are new: they have been run only against fixtures and the fake agent, and no non-Claude agent has been run through the `command` adapter yet. Expect to adjust the prompts, and please open an issue with what you find.
 
@@ -14,7 +16,7 @@ It runs seven steps, each in a fresh context window. Every finding has to cite `
 - [What gets written](#what-gets-written)
 - [Running unattended](#running-unattended)
 - [Other agents](#other-agents)
-- [Running interactively](#running-interactively)
+- [Running interactively in Claude Code](#running-interactively-in-claude-code)
 - [What it is allowed to do](#what-it-is-allowed-to-do)
 - [After the run](#after-the-run)
 - [What the record establishes](#what-the-record-establishes)
@@ -26,7 +28,7 @@ It runs seven steps, each in a fresh context window. Every finding has to cite `
 
 ## Why seven steps
 
-Asking Claude Code "what's the architecture of this repo?" in one prompt gets you a summary of the README. Three things go wrong:
+Asking a coding agent "what's the architecture of this repo?" in one prompt gets you a summary of the README. Three things go wrong:
 
 1. **Context fills up.** Reading a whole codebase in one session crowds out the question. Anthropic's guidance is that output quality drops as the window fills.
 2. **Claims go unchecked.** Without a rule that every claim cites a file and line, you can't tell what was read from what was guessed.
@@ -36,7 +38,7 @@ So each step here has a narrow question, starts with an empty context, reads the
 
 ## Quick start
 
-You need [Claude Code](https://code.claude.com/docs) installed and signed in, `git`, and `jq`. macOS 15 and later ship `jq` at `/usr/bin/jq`; elsewhere install it with your package manager.
+You need `git`, `jq`, and an agent to run the steps. The default is [Claude Code](https://code.claude.com/docs), installed and signed in; it is the only agent run against a real model so far. To use another agent CLI, see [Other agents](#other-agents). macOS 15 and later ship `jq` at `/usr/bin/jq`; elsewhere install it with your package manager.
 
 ```bash
 git clone https://github.com/dirtmerchant/interrogate.git
@@ -141,7 +143,7 @@ bin/measure /path/to/repo-to-assess        # writes .interrogate/metrics/
 
 - **Which run:** a `run_id`, kept when the run is resumed, and the `interrogate_version`.
 - **What was assessed:** the target path, the full commit SHA at the start, and whether the tree was dirty. A non-git target is recorded as such, with no commit.
-- **What did the assessing:** this plugin's version and commit, a SHA-256 of each `SKILL.md`, the adapter (name, version, capabilities, and a hash of its config), and the Claude Code version.
+- **What did the assessing:** interrogate's version and commit, a SHA-256 of each `SKILL.md`, the adapter (name, version, capabilities, and a hash of its config), and the Claude Code version.
 - **How it was measured:** the hash of every `metrics/` file and of the `bin/measure` script that wrote them.
 - **Where the code went:** the provider (`anthropic`, `bedrock`, `google-cloud`, `foundry`, or `other`), the endpoint host, and the region, each with the setting it came from. Values that can't be determined are recorded as unknown, with the reason. Only host names, regions, and variable names are written: never credentials, tokens, or full URLs.
 - **Under what permissions:** the permission mode, and the exact allow and deny lists for each step.
@@ -318,9 +320,9 @@ bin/interrogate --adapter command --adapter-config ~/agents/my-agent.json ~/src/
 
 When an adapter can't fan out to subagents, the runner splits the boundaries sweep across separate sessions, one after another, and has a final session combine their reports. The `command` adapter has only been run against the fake agent in `tests/`. [docs/adapters.md](docs/adapters.md) covers the config, the adapter contract, what isolation does and doesn't cover, and where each field requested for `run.json` is recorded.
 
-## Running interactively
+## Running interactively in Claude Code
 
-Use this when you want to read each step's findings and steer before the next one.
+Use this when you want to read each step's findings and steer before the next one. The steps are packaged as a Claude Code plugin, one skill per step.
 
 Load the plugin for one session:
 
@@ -369,7 +371,7 @@ The skills are marked `disable-model-invocation`, so Claude never starts one on 
 
 ## What it is allowed to do
 
-The unattended runner passes `--permission-mode dontAsk` with a one-rule allow list. In that mode Claude Code denies anything that would otherwise ask for approval, so the limits below are enforced by Claude Code, not requested in a prompt.
+With the default `claude_cli` adapter, the unattended runner passes `--permission-mode dontAsk` with a one-rule allow list. In that mode Claude Code denies anything that would otherwise ask for approval, so the limits below are enforced by Claude Code, not requested in a prompt. The `command` adapter can't enforce them: it runs each step in a separate worktree and fails the step afterwards if anything outside the notes changed (see [docs/adapters.md](docs/adapters.md)).
 
 | Action | Allowed |
 | :- | :- |
@@ -390,7 +392,7 @@ Permission rules are not a sandbox. For a repository you don't trust at all, run
 
 ## After the run
 
-The plugin stops at files. It doesn't commit to your default branch, push, open pull requests, or file issues. A suggested order:
+interrogate stops at files. It doesn't commit to your default branch, push, open pull requests, or file issues. A suggested order:
 
 1. **Read `ARCHITECTURE.md` yourself.** It is a model's assessment. Every citation in it resolved (see `.interrogate/citations.json`), but whether each cited line supports its claim is for you to check: open a sample and read them.
 2. **Open one pull request with `ARCHITECTURE.md`.** Maintainers who know the code disputing the findings is the real review of the assessment.
@@ -404,7 +406,7 @@ The output is a reviewable record of one architecture review, tied to the commit
 
 | Question | Status |
 | :- | :- |
-| Is it tied to what was assessed? | **Yes.** `run.json` records the commit, whether the tree was dirty, and the plugin version and prompt hashes. Citations resolve against that commit. Resume refuses to mix revisions. |
+| Is it tied to what was assessed? | **Yes.** `run.json` records the commit, whether the tree was dirty, and the interrogate version and prompt hashes. Citations resolve against that commit. Resume refuses to mix revisions. |
 | Could it have been altered? | **Partly.** The model can't write the run record, and `--verify` detects files that changed after the run. But `run.json` is unsigned, so anyone who can edit a notes file can also edit its recorded hash. That makes it a check against accidents, not a tamper-proof record. |
 | Can it be verified without trusting the tool? | **Partly.** `check-citations` and `--verify` are short shell scripts that use only `git`, `jq`, and `shasum`, and need no model. The citation check confirms that a citation points at real lines. Whether those lines support the finding is a human reviewer's call. |
 | Where did the source code go? | **Recorded, with stated limits.** The provider, endpoint host, and region are recorded, and `--require-provider` can refuse to start. Detection reads the environment and the settings files the runner can see. Server-managed settings and macOS configuration profiles are invisible to it and are listed as not read. |
